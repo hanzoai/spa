@@ -16,6 +16,7 @@ That's it. No flags, no config files, no Node.js.
 ## What it does
 
 - **SPA mode always on** — `index.html` served for all routes
+- **Per-host overlay** — `/public/_host/<hostname>/` is looked in first for that hostname, so one bundle can give each host its own `index.html` (the `<title>` and `og:` tags a link preview reads), `robots.txt` and `sitemap.xml`; everything else still comes from `/public`. The overlay is reached by hostname only: `/_host/…` is a 404
 - **Smart caching** — hashed assets (Vite `index-DByAis3x.js`) get 1 year immutable, `index.html` + `config.json` get no-cache
 - **Pre-compressed** — serves `.br` and `.gz` files automatically
 - **Security headers** — HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy

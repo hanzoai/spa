@@ -328,22 +328,40 @@ func spaHandler(root string) http.Handler {
 //  2. <root>/<path>.html   — Next.js export with trailingSlash:false (/foo → /foo.html)
 //  3. <root>/<path>/index.html  — Next.js export with trailingSlash:true OR a directory hit
 //  4. <root>/index.html    — SPA fallback for client-side routing
+//
+// One bundle can answer several hostnames. When the build ships
+// <root>/_host/<hostname>/, steps 1–3 look there before root and step 4 serves
+// its index.html, so a host gets its own shell (the <title> and og: tags a link
+// preview reads without running JavaScript), robots.txt and sitemap.xml while
+// every asset stays single. The overlay is reached by hostname only: /_host/…
+// is not a URL.
 func resolveAndServe(w http.ResponseWriter, r *http.Request, root string) {
 	clean := filepath.Clean(r.URL.Path)
-	path := filepath.Join(root, clean)
+	if clean == "/_host" || strings.HasPrefix(clean, "/_host/") {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
+	roots := []string{root}
+	if overlay := hostOverlay(root, r.Host); overlay != "" {
+		roots = []string{overlay, root}
+	}
 
-	if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
-		serveFile(w, r, path, false)
-		return
-	}
-	if fi, err := os.Stat(path + ".html"); err == nil && !fi.IsDir() {
-		serveFile(w, r, path+".html", false)
-		return
-	}
-	idx := filepath.Join(path, "index.html")
-	if fi, err := os.Stat(idx); err == nil && !fi.IsDir() {
-		serveFile(w, r, idx, false)
-		return
+	for _, base := range roots {
+		path := filepath.Join(base, clean)
+		if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
+			serveFile(w, r, path, false)
+			return
+		}
+		if fi, err := os.Stat(path + ".html"); err == nil && !fi.IsDir() {
+			serveFile(w, r, path+".html", false)
+			return
+		}
+		idx := filepath.Join(path, "index.html")
+		if fi, err := os.Stat(idx); err == nil && !fi.IsDir() {
+			serveFile(w, r, idx, false)
+			return
+		}
 	}
 	// A request that names a file — it ends in an asset's extension, or targets
 	// a known asset root — but reached the fallback simply doesn't exist: 404 it
@@ -363,7 +381,39 @@ func resolveAndServe(w http.ResponseWriter, r *http.Request, root string) {
 		http.NotFound(w, r)
 		return
 	}
-	serveFile(w, r, filepath.Join(root, "index.html"), true)
+	// An overlay that carries only robots.txt has no shell of its own; root's is
+	// the shell then.
+	shell := filepath.Join(root, "index.html")
+	if len(roots) > 1 {
+		if fi, err := os.Stat(filepath.Join(roots[0], "index.html")); err == nil && !fi.IsDir() {
+			shell = filepath.Join(roots[0], "index.html")
+		}
+	}
+	serveFile(w, r, shell, true)
+}
+
+// hostOverlay returns <root>/_host/<hostname> when the build ships one for the
+// request's Host, and "" otherwise. The hostname is lowercased and loses its
+// port. Only letters, digits, '-' and single dots between labels are accepted,
+// so a hostile Host header cannot name a path outside the overlay.
+func hostOverlay(root, host string) string {
+	if i := strings.IndexByte(host, ':'); i >= 0 {
+		host = host[:i]
+	}
+	host = strings.ToLower(host)
+	if host == "" || host[0] == '.' || strings.Contains(host, "..") {
+		return ""
+	}
+	for _, c := range host {
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
+			return ""
+		}
+	}
+	dir := filepath.Join(root, "_host", host)
+	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+		return dir
+	}
+	return ""
 }
 
 // What a browser fetches as a subresource rather than navigates to. A build
