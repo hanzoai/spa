@@ -7,3 +7,14 @@ images:
     dockerfile: Dockerfile
     repo: ghcr.io/hanzoai/spa
     platforms: [linux/amd64, linux/arm64]
+
+# The gate. CGO_ENABLED=0 because the image is: the Dockerfile builds a static
+# binary for a scratch runtime, so a gate built any other way is not gating the
+# artifact.
+test:
+  - name: test
+    run: |
+      set -euo pipefail
+      CGO_ENABLED=0 go build ./...
+      CGO_ENABLED=0 go vet ./...
+      CGO_ENABLED=0 go test -cover ./...

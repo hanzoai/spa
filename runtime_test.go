@@ -328,3 +328,73 @@ func TestAcceptsEncoding(t *testing.T) {
 		}
 	}
 }
+
+// One bundle answers several hostnames. A build ships <root>/_host/<host>/ for
+// each host that needs its own shell (the <title> and og: tags a link preview
+// reads without running JavaScript), robots.txt or sitemap; every file the
+// overlay does not name still comes from root.
+func TestHostOverlay(t *testing.T) {
+	dir := t.TempDir()
+	for rel, body := range map[string]string{
+		"index.html":                 "ROOT",
+		"robots.txt":                 "ROOT-ROBOTS",
+		"assets/app.js":              "JS",
+		"guide/index.html":           "GUIDE",
+		"_host/hanzo.bot/index.html": "BOT",
+		"_host/hanzo.bot/robots.txt": "BOT-ROBOTS",
+	} {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := spaHandler(dir)
+
+	cases := []struct {
+		host, path string
+		status     int
+		body       string
+		why        string
+	}{
+		{"hanzo.bot", "/", 200, "BOT", "the host's own shell"},
+		{"hanzo.bot", "/pricing", 200, "BOT", "a client route falls back to the host's shell, not root's"},
+		{"HANZO.BOT:8080", "/", 200, "BOT", "hostnames compare case-insensitively and without the port"},
+		{"hanzo.bot", "/robots.txt", 200, "BOT-ROBOTS", "the overlay's file wins over root's"},
+		{"hanzo.bot", "/assets/app.js", 200, "JS", "what the overlay does not name comes from root"},
+		{"hanzo.bot", "/guide", 200, "GUIDE", "a page root exports beats the fallback"},
+		{"hanzo.app", "/", 200, "ROOT", "a host with no overlay is unchanged"},
+		{"hanzo.app", "/robots.txt", 200, "ROOT-ROBOTS", "a host with no overlay is unchanged"},
+		{"hanzo.app", "/missing", 200, "ROOT", "a host with no overlay is unchanged"},
+		{"../hanzo.bot", "/", 200, "ROOT", "a hostile Host header cannot name a path"},
+		{"hanzo.bot/..", "/", 200, "ROOT", "a hostile Host header cannot name a path"},
+		{"", "/", 200, "ROOT", "no Host header"},
+		{"hanzo.app", "/_host/hanzo.bot/index.html", 404, "", "the overlay is reached by hostname only"},
+		{"hanzo.app", "/_host/hanzo.bot/", 404, "", "the overlay is reached by hostname only"},
+		{"hanzo.bot", "/_host", 404, "", "the overlay is reached by hostname only"},
+	}
+	for _, c := range cases {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.URL.Path = c.path
+		req.Host = c.host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != c.status {
+			t.Errorf("Host %q GET %s = %d, want %d (%s)", c.host, c.path, rec.Code, c.status, c.why)
+			continue
+		}
+		if c.status == 200 && rec.Body.String() != c.body {
+			t.Errorf("Host %q GET %s = %q, want %q (%s)", c.host, c.path, rec.Body.String(), c.body, c.why)
+		}
+	}
+	// The host's shell is a shell: it must not be cached any more than root's.
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Host = "hanzo.bot"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+		t.Errorf("host shell Cache-Control = %q, want no-cache", cc)
+	}
+}
