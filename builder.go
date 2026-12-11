@@ -27,11 +27,53 @@ type BuildOptions struct {
 	Root      string
 	Entry     string
 	OutDir    string
+	BasePath  string
 	Title     string
 	PublicDir string
 	HTMLFile  string
+	Aliases   map[string]string
 	Compress  bool
 	Dev       bool
+}
+
+type aliasFlag map[string]string
+
+func (a *aliasFlag) String() string {
+	if a == nil || len(*a) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(*a))
+	for k := range *a {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+(*a)[k])
+	}
+	return strings.Join(parts, ",")
+}
+
+func (a *aliasFlag) Set(val string) error {
+	from, to, ok := strings.Cut(val, "=")
+	from = strings.TrimSpace(from)
+	to = strings.TrimSpace(to)
+	if !ok || from == "" || to == "" {
+		return fmt.Errorf("invalid alias %q: expected from=to", val)
+	}
+	if *a == nil {
+		*a = make(map[string]string)
+	}
+	(*a)[from] = to
+	return nil
+}
+
+func normalizeBasePath(raw string) string {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "/"
+	}
+	return "/" + trimmed + "/"
 }
 
 // BuildManifest is written to <out>/build-manifest.json after every production build.
@@ -62,14 +104,20 @@ type esbuildMetafile struct {
 func runBuildCLI(args []string) {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
 	var opts BuildOptions
+	var aliases aliasFlag
 	fs.StringVar(&opts.Root, "root", ".", "Project root directory")
-	fs.StringVar(&opts.Entry, "entry", "", "Entry file (auto-detects src/main.tsx, src/index.tsx, src/main.ts, src/index.ts)")
+	fs.StringVar(&opts.Entry, "entry", "", "Entry file (auto-detects index.html script or src/main.tsx, src/index.tsx, src/main.ts, src/index.ts)")
 	fs.StringVar(&opts.OutDir, "out", "dist", "Output directory")
+	fs.StringVar(&opts.BasePath, "base-path", "/", "URL base path prefix for emitted assets and config.json (e.g. /admin)")
 	fs.StringVar(&opts.Title, "title", "", "HTML document title (defaults to package.json name or \"Hanzo\")")
 	fs.StringVar(&opts.PublicDir, "public", "", "Static public directory to copy into out (defaults to <root>/public if present)")
 	fs.StringVar(&opts.HTMLFile, "html", "", "Custom HTML template file (defaults to <root>/index.html if present)")
+	fs.Var(&aliases, "alias", "Repeatable module alias mapping from=to (relative paths resolve against -root)")
 	fs.BoolVar(&opts.Compress, "compress", true, "Precompress static assets with gzip (.gz) and brotli (.br)")
 	_ = fs.Parse(args)
+	if len(aliases) > 0 {
+		opts.Aliases = map[string]string(aliases)
+	}
 
 	res, err := RunBuild(opts)
 	if err != nil {
@@ -116,7 +164,7 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		return nil, formatEsbuildErrors(result.Errors)
 	}
 
-	jsEntry, cssEntries, assets, totalBytes, err := parseBuildMetafile(result.Metafile, cfg.absRoot, cfg.outDir, cfg.entryPath)
+	jsEntry, cssEntries, assets, totalBytes, err := parseBuildMetafile(result.Metafile, cfg.absRoot, cfg.outDir, cfg.entryPath, cfg.basePath)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +175,7 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 
 	htmlDoc, err := renderHTMLDocument(cfg.htmlTemplate, htmlRenderParams{
 		Title:      cfg.title,
+		BasePath:   cfg.basePath,
 		JSEntry:    jsEntry,
 		CSSEntries: cssEntries,
 		DevHMR:     false,
@@ -175,9 +224,11 @@ type resolvedBuildConfig struct {
 	absRoot      string
 	entryPath    string
 	outDir       string
+	basePath     string
 	publicDir    string
 	title        string
 	htmlTemplate string
+	aliases      map[string]string
 	dev          bool
 }
 
@@ -191,7 +242,25 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 		return resolvedBuildConfig{}, fmt.Errorf("resolve root: %w", err)
 	}
 
-	entryPath, err := detectEntry(absRoot, opts.Entry)
+	var htmlTemplate string
+	if opts.HTMLFile != "" {
+		p := opts.HTMLFile
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(absRoot, p)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return resolvedBuildConfig{}, fmt.Errorf("read html template %s: %w", p, err)
+		}
+		htmlTemplate = string(raw)
+	} else {
+		candidate := filepath.Join(absRoot, "index.html")
+		if raw, err := os.ReadFile(candidate); err == nil {
+			htmlTemplate = string(raw)
+		}
+	}
+
+	entryPath, err := detectEntry(absRoot, opts.Entry, htmlTemplate)
 	if err != nil {
 		return resolvedBuildConfig{}, err
 	}
@@ -215,21 +284,11 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 		publicDir = filepath.Join(absRoot, publicDir)
 	}
 
-	var htmlTemplate string
-	if opts.HTMLFile != "" {
-		p := opts.HTMLFile
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(absRoot, p)
-		}
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return resolvedBuildConfig{}, fmt.Errorf("read html template %s: %w", p, err)
-		}
-		htmlTemplate = string(raw)
-	} else {
-		candidate := filepath.Join(absRoot, "index.html")
-		if raw, err := os.ReadFile(candidate); err == nil {
-			htmlTemplate = string(raw)
+	var aliases map[string]string
+	if len(opts.Aliases) > 0 {
+		aliases = make(map[string]string, len(opts.Aliases))
+		for k, v := range opts.Aliases {
+			aliases[k] = v
 		}
 	}
 
@@ -237,14 +296,18 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 		absRoot:      absRoot,
 		entryPath:    entryPath,
 		outDir:       outDir,
+		basePath:     normalizeBasePath(opts.BasePath),
 		publicDir:    publicDir,
 		title:        detectTitle(absRoot, opts.Title),
 		htmlTemplate: htmlTemplate,
+		aliases:      aliases,
 		dev:          opts.Dev,
 	}, nil
 }
 
-func detectEntry(absRoot, explicit string) (string, error) {
+var htmlEntrySrcRE = regexp.MustCompile(`(?i)<script\b[^>]*\bsrc=["'](/?src/[^"']+)["'][^>]*>`)
+
+func detectEntry(absRoot, explicit, htmlTemplate string) (string, error) {
 	if explicit != "" {
 		p := explicit
 		if !filepath.IsAbs(p) {
@@ -255,6 +318,15 @@ func detectEntry(absRoot, explicit string) (string, error) {
 			return "", fmt.Errorf("entry file not found: %s", p)
 		}
 		return p, nil
+	}
+	if htmlTemplate != "" {
+		if m := htmlEntrySrcRE.FindStringSubmatch(htmlTemplate); len(m) == 2 {
+			rel := strings.TrimPrefix(m[1], "/")
+			p := filepath.Join(absRoot, filepath.FromSlash(rel))
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				return p, nil
+			}
+		}
 	}
 	candidates := []string{
 		"src/main.tsx",
@@ -297,13 +369,20 @@ func createEsbuildOptions(cfg resolvedBuildConfig) api.BuildOptions {
 	entryNames := "[name]-[hash]"
 	nodeEnv := `"production"`
 	isDev := "false"
+	isProd := "true"
 	sourcemap := api.SourceMapNone
 	if cfg.dev {
 		entryNames = "[name]"
 		nodeEnv = `"development"`
 		isDev = "true"
+		isProd = "false"
 		sourcemap = api.SourceMapInline
 	}
+
+	basePath := normalizeBasePath(cfg.basePath)
+	basePathJSONBytes, _ := json.Marshal(basePath)
+	basePathJSON := string(basePathJSONBytes)
+	importMetaEnvJSON := fmt.Sprintf(`{"MODE":%s,"PROD":%s,"DEV":%s,"BASE_URL":%s}`, nodeEnv, isProd, isDev, basePathJSON)
 
 	return api.BuildOptions{
 		EntryPointsAdvanced: []api.EntryPoint{
@@ -316,7 +395,7 @@ func createEsbuildOptions(cfg resolvedBuildConfig) api.BuildOptions {
 		Target:            api.ES2022,
 		JSX:               api.JSXAutomatic,
 		Outdir:            filepath.Join(cfg.outDir, "assets"),
-		PublicPath:        "/assets/",
+		PublicPath:        basePath + "assets/",
 		EntryNames:        entryNames,
 		ChunkNames:        "chunks/[name]-[hash]",
 		AssetNames:        "media/[name]-[hash]",
@@ -327,6 +406,7 @@ func createEsbuildOptions(cfg resolvedBuildConfig) api.BuildOptions {
 		Metafile:          true,
 		Write:             true,
 		AbsWorkingDir:     cfg.absRoot,
+		ResolveExtensions: []string{".web.tsx", ".web.ts", ".web.jsx", ".web.js", ".tsx", ".ts", ".jsx", ".js", ".json"},
 		Conditions:        []string{"browser", "module", "import", "default"},
 		MainFields:        []string{"browser", "module", "main"},
 		Define: map[string]string{
@@ -334,6 +414,11 @@ func createEsbuildOptions(cfg resolvedBuildConfig) api.BuildOptions {
 			"process.env.GUI_TARGET":     `"web"`,
 			"process.env.TAMAGUI_TARGET": `"web"`,
 			"__DEV__":                    isDev,
+			"import.meta.env":            importMetaEnvJSON,
+			"import.meta.env.MODE":       nodeEnv,
+			"import.meta.env.PROD":       isProd,
+			"import.meta.env.DEV":        isDev,
+			"import.meta.env.BASE_URL":   basePathJSON,
 		},
 		Loader: map[string]api.Loader{
 			".woff":  api.LoaderFile,
@@ -347,37 +432,67 @@ func createEsbuildOptions(cfg resolvedBuildConfig) api.BuildOptions {
 			".avif":  api.LoaderFile,
 			".gif":   api.LoaderFile,
 			".svg":   api.LoaderFile,
+			".ico":   api.LoaderFile,
 			".wasm":  api.LoaderFile,
 		},
-		Plugins: []api.Plugin{hanzoGuiPlugin(cfg.absRoot)},
+		Plugins: []api.Plugin{hanzoGuiPlugin(cfg.absRoot, cfg.aliases)},
 	}
 }
 
 // hanzoGuiPlugin creates an esbuild plugin that guarantees single-instance
-// resolution of @hanzo/gui, @hanzogui/core, @hanzogui/web, react-native ->
-// @hanzogui/react-native-web-lite, react-native-svg -> @hanzogui/react-native-svg,
-// @hanzo/font/css, and the ~/ -> <root>/src/ alias. Only packages actually
+// resolution of React, @hanzo/gui, @hanzo/ui, @hanzogui/{core,web,portal,toast},
+// react-native -> @hanzogui/react-native-web-lite (falling back to
+// react-native-web), react-native-svg -> @hanzogui/react-native-svg (when
+// installed), @react-native/assets-registry/registry ->
+// react-native-web/dist/modules/AssetRegistry, @hanzo/font/css, explicit
+// -alias overrides, and the ~/ -> <root>/src/ alias. Only packages actually
 // installed in node_modules (walking up from root for monorepos/pnpm/bun)
 // register resolvers, so plain React/TS SPAs build without modification.
-func hanzoGuiPlugin(absRoot string) api.Plugin {
+func hanzoGuiPlugin(absRoot string, aliases map[string]string) api.Plugin {
 	baseSearch := []string{absRoot}
 
 	guiDir, guiPkg, hasGUI := resolveNodePackage(baseSearch, "@hanzo/gui")
 	guiSearch := baseSearch
 	if hasGUI {
-		guiSearch = []string{guiDir, absRoot}
+		// Project root's node_modules wins over @hanzo/gui's transitive store copy.
+		guiSearch = []string{absRoot, guiDir}
 	}
 
+	reactDir, reactPkg, hasReact := resolveNodePackage(baseSearch, "react")
+	reactDomDir, reactDomPkg, hasReactDom := resolveNodePackage(baseSearch, "react-dom")
+	uiDir, uiPkg, hasUI := resolveNodePackage(baseSearch, "@hanzo/ui")
 	coreDir, corePkg, hasCore := resolveNodePackage(guiSearch, "@hanzogui/core")
 	webDir, webPkg, hasWeb := resolveNodePackage(guiSearch, "@hanzogui/web")
+	portalDir, portalPkg, hasPortal := resolveNodePackage(guiSearch, "@hanzogui/portal")
+	toastDir, toastPkg, hasToast := resolveNodePackage(guiSearch, "@hanzogui/toast")
 	rnwlDir, rnwlPkg, hasRNWL := resolveNodePackage(guiSearch, "@hanzogui/react-native-web-lite")
+	rnwDir, rnwPkg, hasRNW := resolveNodePackage(guiSearch, "react-native-web")
 	rnSvgDir, rnSvgPkg, hasRNSvg := resolveNodePackage(guiSearch, "@hanzogui/react-native-svg")
 	fontDir, fontPkg, hasFont := resolveNodePackage(guiSearch, "@hanzo/font")
 	appDir, appPkg, hasApp := resolveNodePackage(baseSearch, "@hanzo/app")
+	_, _, hasNextTheme := resolveNodePackage(baseSearch, "@hanzogui/next-theme")
 
+	reactEntry := ""
+	reactJsxEntry := ""
+	reactJsxDevEntry := ""
+	if hasReact {
+		reactEntry = resolvePackageESM(reactDir, reactPkg)
+		reactJsxEntry = resolvePackageSubpath(reactDir, reactPkg, "jsx-runtime", "jsx-runtime.js")
+		reactJsxDevEntry = resolvePackageSubpath(reactDir, reactPkg, "jsx-dev-runtime", "jsx-dev-runtime.js")
+	}
+	reactDomEntry := ""
+	reactDomClientEntry := ""
+	if hasReactDom {
+		reactDomEntry = resolvePackageESM(reactDomDir, reactDomPkg)
+		reactDomClientEntry = resolvePackageSubpath(reactDomDir, reactDomPkg, "client", "client.js")
+	}
 	guiEntry := ""
 	if hasGUI {
 		guiEntry = resolvePackageESM(guiDir, guiPkg)
+	}
+	uiEntry := ""
+	if hasUI {
+		uiEntry = resolvePackageESM(uiDir, uiPkg)
 	}
 	coreEntry := ""
 	if hasCore {
@@ -387,9 +502,28 @@ func hanzoGuiPlugin(absRoot string) api.Plugin {
 	if hasWeb {
 		webEntry = resolvePackageESM(webDir, webPkg)
 	}
+	portalEntry := ""
+	if hasPortal {
+		portalEntry = resolvePackageESM(portalDir, portalPkg)
+	}
+	toastEntry := ""
+	if hasToast {
+		toastEntry = resolvePackageESM(toastDir, toastPkg)
+	}
 	rnwlEntry := ""
 	if hasRNWL {
 		rnwlEntry = resolvePackageESM(rnwlDir, rnwlPkg)
+	}
+	rnwEntry := ""
+	if hasRNW {
+		rnwEntry = resolvePackageESM(rnwDir, rnwPkg)
+	}
+	assetRegistryEntry := ""
+	if hasRNW {
+		assetRegistryEntry, _ = resolveFilePath(filepath.Join(rnwDir, "dist", "modules", "AssetRegistry"))
+	}
+	if assetRegistryEntry == "" && hasRNWL {
+		assetRegistryEntry, _ = resolveFilePath(filepath.Join(rnwlDir, "dist", "esm", "AssetRegistry"))
 	}
 	rnSvgEntry := ""
 	if hasRNSvg {
@@ -416,6 +550,99 @@ func hanzoGuiPlugin(absRoot string) api.Plugin {
 	return api.Plugin{
 		Name: "hanzo-gui-native-resolve",
 		Setup: func(build api.PluginBuild) {
+			// User-specified -alias overrides take highest precedence.
+			if len(aliases) > 0 {
+				aliasKeys := make([]string, 0, len(aliases))
+				for k := range aliases {
+					aliasKeys = append(aliasKeys, k)
+				}
+				sort.Strings(aliasKeys)
+				for _, from := range aliasKeys {
+					target := aliases[from]
+					filter := "^" + regexp.QuoteMeta(from) + "$"
+					if strings.HasPrefix(target, ".") || filepath.IsAbs(target) {
+						absTarget := target
+						if !filepath.IsAbs(absTarget) {
+							absTarget = filepath.Join(absRoot, filepath.FromSlash(target))
+						}
+						if resolved, ok := resolveFilePath(absTarget); ok {
+							absTarget = resolved
+						}
+						resolvedPath := absTarget
+						build.OnResolve(api.OnResolveOptions{Filter: filter}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+							return api.OnResolveResult{Path: resolvedPath}, nil
+						})
+					} else {
+						aliasFrom, aliasTo := from, target
+						build.OnResolve(api.OnResolveOptions{Filter: filter}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+							if args.Path == aliasTo || args.PluginData == aliasFrom {
+								return api.OnResolveResult{}, nil
+							}
+							resolveDir := args.ResolveDir
+							if resolveDir == "" {
+								resolveDir = absRoot
+							}
+							res := build.Resolve(aliasTo, api.ResolveOptions{
+								ResolveDir: resolveDir,
+								Kind:       args.Kind,
+								PluginData: aliasFrom,
+							})
+							if len(res.Errors) > 0 {
+								// Retry from project root in case target is installed at root.
+								resRoot := build.Resolve(aliasTo, api.ResolveOptions{
+									ResolveDir: absRoot,
+									Kind:       args.Kind,
+									PluginData: aliasFrom,
+								})
+								if len(resRoot.Errors) == 0 {
+									res = resRoot
+								}
+							}
+							return api.OnResolveResult{
+								Path:      res.Path,
+								External:  res.External,
+								Namespace: res.Namespace,
+								Suffix:    res.Suffix,
+								SideEffects: func() api.SideEffects {
+									if res.SideEffects {
+										return api.SideEffectsTrue
+									}
+									return api.SideEffectsFalse
+								}(),
+								Errors:   res.Errors,
+								Warnings: res.Warnings,
+							}, nil
+						})
+					}
+				}
+			}
+
+			// Single-instance deduping for React & @hanzo/gui runtime contexts.
+			if reactEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^react$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: reactEntry}, nil
+				})
+			}
+			if reactJsxEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^react/jsx-runtime$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: reactJsxEntry}, nil
+				})
+			}
+			if reactJsxDevEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^react/jsx-dev-runtime$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: reactJsxDevEntry}, nil
+				})
+			}
+			if reactDomEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^react-dom$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: reactDomEntry}, nil
+				})
+			}
+			if reactDomClientEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^react-dom/client$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: reactDomClientEntry}, nil
+				})
+			}
 			if coreEntry != "" {
 				build.OnResolve(api.OnResolveOptions{Filter: `^@hanzogui/core$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
 					return api.OnResolveResult{Path: coreEntry}, nil
@@ -426,11 +653,29 @@ func hanzoGuiPlugin(absRoot string) api.Plugin {
 					return api.OnResolveResult{Path: webEntry}, nil
 				})
 			}
+			if portalEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^@hanzogui/portal$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: portalEntry}, nil
+				})
+			}
+			if toastEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^@hanzogui/toast$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: toastEntry}, nil
+				})
+			}
 			if guiEntry != "" {
 				build.OnResolve(api.OnResolveOptions{Filter: `^@hanzo/gui$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
 					return api.OnResolveResult{Path: guiEntry}, nil
 				})
 			}
+			if uiEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^@hanzo/ui$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: uiEntry}, nil
+				})
+			}
+
+			// react-native -> @hanzogui/react-native-web-lite if installed,
+			// falling back to react-native-web when react-native-web-lite is absent.
 			if rnwlEntry != "" {
 				build.OnResolve(api.OnResolveOptions{Filter: `^react-native$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
 					return api.OnResolveResult{Path: rnwlEntry}, nil
@@ -443,10 +688,13 @@ func hanzoGuiPlugin(absRoot string) api.Plugin {
 				})
 				build.OnResolve(api.OnResolveOptions{Filter: `^react-native(?:-web)?/dist/(?:exports|modules)/(.+)$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
 					var rel string
+					var subKind string
 					if _, after, ok := strings.Cut(args.Path, "/dist/exports/"); ok {
 						rel = after
+						subKind = "exports"
 					} else if _, after, ok := strings.Cut(args.Path, "/dist/modules/"); ok {
 						rel = after
+						subKind = "modules"
 					}
 					if rel == "" {
 						return api.OnResolveResult{}, nil
@@ -459,6 +707,9 @@ func hanzoGuiPlugin(absRoot string) api.Plugin {
 					}
 					if (leaf == "index" || leaf == "index.js") && len(parts) >= 2 {
 						candidates = append(candidates, filepath.Join(rnwlDir, "dist", "esm", parts[len(parts)-2]))
+					}
+					if hasRNW && subKind != "" {
+						candidates = append(candidates, filepath.Join(rnwDir, "dist", subKind, filepath.FromSlash(rel)))
 					}
 					for _, c := range candidates {
 						if resolved, ok := resolveFilePath(c); ok {
@@ -475,6 +726,30 @@ func hanzoGuiPlugin(absRoot string) api.Plugin {
 					}
 					return api.OnResolveResult{Path: candidate}, nil
 				})
+			} else if rnwEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^react-native$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: rnwEntry}, nil
+				})
+				build.OnResolve(api.OnResolveOptions{Filter: `^react-native-web$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: rnwEntry}, nil
+				})
+				build.OnResolve(api.OnResolveOptions{Filter: `^react-native/package\.json$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: rnwPkg}, nil
+				})
+				build.OnResolve(api.OnResolveOptions{Filter: `^react-native/dist/(.+)$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					rel := strings.TrimPrefix(args.Path, "react-native/dist/")
+					candidate := filepath.Join(rnwDir, "dist", filepath.FromSlash(rel))
+					if resolved, ok := resolveFilePath(candidate); ok {
+						return api.OnResolveResult{Path: resolved}, nil
+					}
+					return api.OnResolveResult{Path: candidate}, nil
+				})
+			}
+
+			if assetRegistryEntry != "" {
+				build.OnResolve(api.OnResolveOptions{Filter: `^@react-native/assets-registry/registry$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: assetRegistryEntry}, nil
+				})
 			}
 			if rnSvgEntry != "" {
 				build.OnResolve(api.OnResolveOptions{Filter: `^react-native-svg$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
@@ -486,7 +761,7 @@ func hanzoGuiPlugin(absRoot string) api.Plugin {
 					return api.OnResolveResult{Path: fontCSSEntry}, nil
 				})
 			}
-			if themeShim != "" {
+			if !hasNextTheme && themeShim != "" {
 				build.OnResolve(api.OnResolveOptions{Filter: `^@hanzogui/next-theme$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
 					return api.OnResolveResult{Path: themeShim}, nil
 				})
@@ -667,7 +942,7 @@ func resolveConditionTarget(val any) string {
 	return ""
 }
 
-var resolveExtensions = []string{".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".css", ".json"}
+var resolveExtensions = []string{".web.tsx", ".web.ts", ".web.jsx", ".web.js", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".css", ".json"}
 
 func resolveFilePath(candidate string) (string, bool) {
 	if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
@@ -690,7 +965,8 @@ func resolveFilePath(candidate string) (string, bool) {
 	return "", false
 }
 
-func parseBuildMetafile(metaJSON, absRoot, outDir, entryPath string) (jsEntry string, cssEntries []string, assets []string, totalBytes int64, err error) {
+func parseBuildMetafile(metaJSON, absRoot, outDir, entryPath, basePath string) (jsEntry string, cssEntries []string, assets []string, totalBytes int64, err error) {
+	basePath = normalizeBasePath(basePath)
 	var meta esbuildMetafile
 	if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
 		return "", nil, nil, 0, fmt.Errorf("parse esbuild metafile: %w", err)
@@ -709,13 +985,13 @@ func parseBuildMetafile(metaJSON, absRoot, outDir, entryPath string) (jsEntry st
 			absOut = filepath.Join(absRoot, filepath.FromSlash(metaOutPath))
 		}
 		if rel, err := filepath.Rel(absOutDir, absOut); err == nil && !strings.HasPrefix(rel, "..") {
-			return "/" + filepath.ToSlash(rel)
+			return basePath + strings.TrimPrefix(filepath.ToSlash(rel), "/")
 		}
 		s := filepath.ToSlash(metaOutPath)
 		if idx := strings.Index(s, "assets/"); idx >= 0 {
-			return "/" + s[idx:]
+			return basePath + s[idx:]
 		}
-		return "/" + strings.TrimPrefix(s, "/")
+		return basePath + strings.TrimPrefix(s, "/")
 	}
 
 	cssSeen := map[string]bool{}
@@ -773,7 +1049,7 @@ func parseBuildMetafile(metaJSON, absRoot, outDir, entryPath string) (jsEntry st
 			continue
 		}
 		pubURL := toPublicURL(outPath)
-		if !strings.HasPrefix(pubURL, "/assets/chunks/") {
+		if !strings.HasPrefix(pubURL, basePath+"assets/chunks/") {
 			addCSS(pubURL)
 		}
 	}
@@ -789,20 +1065,26 @@ func parseBuildMetafile(metaJSON, absRoot, outDir, entryPath string) (jsEntry st
 
 type htmlRenderParams struct {
 	Title      string
+	BasePath   string
 	JSEntry    string
 	CSSEntries []string
 	DevHMR     bool
 }
 
-var devSrcScriptRE = regexp.MustCompile(`(?i)<script\b[^>]*\bsrc=["']/?src/[^"']+["'][^>]*>\s*</script>\s*`)
+var (
+	devSrcScriptRE  = regexp.MustCompile(`(?i)<script\b[^>]*\bsrc=["']/?src/[^"']+["'][^>]*>\s*</script>\s*`)
+	htmlAssetAttrRE = regexp.MustCompile(`(?i)\b(src|href)=(["'])/(assets/|config\.json)`)
+)
 
 func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, error) {
+	basePath := normalizeBasePath(p.BasePath)
 	nodeEnv := "production"
 	if p.DevHMR {
 		nodeEnv = "development"
 	}
 	nodeEnvJSON, _ := json.Marshal(nodeEnv)
 	jsEntryJSON, _ := json.Marshal(p.JSEntry)
+	configURLJSON, _ := json.Marshal(basePath + "config.json")
 
 	var cssBuf strings.Builder
 	for _, href := range p.CSSEntries {
@@ -814,12 +1096,12 @@ func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, erro
       window.global = window.global || window;
       (async () => {
         try {
-          const r = await fetch('/config.json', { cache: 'no-store' });
+          const r = await fetch(%s, { cache: 'no-store' });
           if (r.ok) window.__HANZO_SPA_CONFIG__ = await r.json();
         } catch {}
         await import(%s);
       })();
-    </script>`, string(nodeEnvJSON), string(jsEntryJSON))
+    </script>`, string(nodeEnvJSON), string(configURLJSON), string(jsEntryJSON))
 
 	if p.DevHMR {
 		bootScript += "\n    <script>new EventSource('/__gui_hmr').onmessage = () => location.reload();</script>"
@@ -829,6 +1111,9 @@ func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, erro
 		doc := customTemplate
 		doc = strings.ReplaceAll(doc, "{{TITLE}}", html.EscapeString(p.Title))
 		doc = devSrcScriptRE.ReplaceAllString(doc, "")
+		if basePath != "/" {
+			doc = htmlAssetAttrRE.ReplaceAllString(doc, "${1}=${2}"+basePath+"${3}")
+		}
 		if cssBuf.Len() > 0 {
 			if idx := indexCaseInsensitive(doc, "</head>"); idx >= 0 {
 				doc = doc[:idx] + cssBuf.String() + doc[idx:]
