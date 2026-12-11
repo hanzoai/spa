@@ -118,6 +118,7 @@ func runDevCLI(args []string) {
 	fs.StringVar(&opts.PublicDir, "public", "", "Static public directory to copy into out (defaults to <root>/public if present)")
 	fs.StringVar(&opts.HTMLFile, "html", "", "Custom HTML template file (defaults to <root>/index.html if present)")
 	fs.Var(&aliases, "alias", "Repeatable module alias mapping from=to (relative paths resolve against -root)")
+	fs.StringVar(&opts.SourceMap, "sourcemap", "inline", "Source map mode: inline, linked, external, none")
 	fs.StringVar(&opts.Host, "host", "127.0.0.1", "Dev server bind host")
 	fs.StringVar(&opts.Port, "port", defaultPort, "Dev server port")
 	fs.StringVar(&opts.APIOrigin, "api", defaultAPI, "Upstream API origin for /v1/* and /zap/* proxy (defaults to HANZO_API_ORIGIN or https://api.hanzo.ai)")
