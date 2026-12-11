@@ -2,13 +2,16 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -144,6 +147,7 @@ console.log(boot());
 		"GUI_TARGET",
 		"TAMAGUI_TARGET",
 		"/config.json",
+		`<link rel="modulepreload" href="` + res.Manifest.EntryJS + `"`,
 		`import("` + res.Manifest.EntryJS + `")`,
 	} {
 		if !strings.Contains(idxHTML, want) {
@@ -953,5 +957,505 @@ func TestDevProxyParsingAndRouting(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || gotAPIPath != "/v1/models" || string(body) != "API_OK" {
 		t.Errorf("/v1/models: status=%d gotPath=%q body=%q", resp.StatusCode, gotAPIPath, body)
+	}
+}
+
+func collectDirFiles(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	out := map[string][]byte{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		out[filepath.ToSlash(rel)] = raw
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return out
+}
+
+func TestBuildDeterministicByteIdentical(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "package.json"), `{"name":"det-app","version":"1.0.0"}`)
+	writeTestFile(t, filepath.Join(root, "public", "robots.txt"), "User-agent: *\nAllow: /\n")
+	writeTestFile(t, filepath.Join(root, "src", "styles.css"), `body { background: #111; color: #eee; margin: 0; }`)
+	writeTestFile(t, filepath.Join(root, "src", "lazy.ts"), `export const lazyMsg = "LAZY_CHUNK_PAYLOAD";`)
+	writeTestFile(t, filepath.Join(root, "src", "main.ts"), `
+import "./styles.css";
+export async function boot() {
+  const m = await import("./lazy");
+  console.log("DETERMINISTIC_OK", m.lazyMsg);
+}
+boot();
+`)
+
+	res1, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist1",
+		Compress: true,
+		NoCache:  true,
+	})
+	if err != nil {
+		t.Fatalf("build 1 failed: %v", err)
+	}
+
+	// Sleep briefly so wall-clock timestamps differ between builds.
+	time.Sleep(15 * time.Millisecond)
+
+	res2, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist2",
+		Compress: true,
+		NoCache:  true,
+	})
+	if err != nil {
+		t.Fatalf("build 2 failed: %v", err)
+	}
+
+	files1 := collectDirFiles(t, res1.OutDir)
+	files2 := collectDirFiles(t, res2.OutDir)
+	if len(files1) != len(files2) {
+		t.Fatalf("file count mismatch: dist1=%d dist2=%d", len(files1), len(files2))
+	}
+	for rel, b1 := range files1 {
+		b2, ok := files2[rel]
+		if !ok {
+			t.Fatalf("dist2 missing file %s", rel)
+		}
+		if !bytes.Equal(b1, b2) {
+			t.Fatalf("file %s differs byte-for-byte across identical builds!\ndist1:\n%s\ndist2:\n%s", rel, b1, b2)
+		}
+	}
+
+	// Verify build-manifest.json omits nondeterministic wall-clock fields.
+	manifestRaw := string(files1["build-manifest.json"])
+	for _, forbidden := range []string{`"durationMs"`, `"builtAt"`} {
+		if strings.Contains(manifestRaw, forbidden) {
+			t.Errorf("build-manifest.json must not contain nondeterministic field %s:\n%s", forbidden, manifestRaw)
+		}
+	}
+
+	m := res1.Manifest
+	if len(m.InputHash) != 64 {
+		t.Errorf("InputHash length = %d, want 64 hex chars (%q)", len(m.InputHash), m.InputHash)
+	}
+	if m.EntryBytes <= 0 || m.EntryBrotliBytes <= 0 || m.EntryGzipBytes <= 0 {
+		t.Errorf("expected positive entry byte metrics: %+v", m)
+	}
+	if m.CSSBytes <= 0 || m.CSSBrotliBytes <= 0 {
+		t.Errorf("expected positive CSS byte metrics: %+v", m)
+	}
+	if len(m.Chunks) < 3 {
+		t.Errorf("expected entry + lazy chunk + css in Chunks, got %+v", m.Chunks)
+	}
+	if !sort.StringsAreSorted(m.Assets) {
+		t.Errorf("manifest.Assets not sorted: %v", m.Assets)
+	}
+	if !sort.StringsAreSorted(m.CSS) {
+		t.Errorf("manifest.CSS not sorted: %v", m.CSS)
+	}
+	for i := 1; i < len(m.Chunks); i++ {
+		if m.Chunks[i-1].Path > m.Chunks[i].Path {
+			t.Errorf("manifest.Chunks not sorted by path: %+v", m.Chunks)
+		}
+	}
+
+	// Verify exact initialTransferBrotliBytes = index.html.br + entry.js.br + css.br.
+	htmlBr := int64(len(files1["index.html.br"]))
+	wantInitialBr := htmlBr + m.EntryBrotliBytes + m.CSSBrotliBytes
+	if m.InitialTransferBrotliBytes != wantInitialBr {
+		t.Errorf("InitialTransferBrotliBytes = %d, want %d (html=%d + entry=%d + css=%d)",
+			m.InitialTransferBrotliBytes, wantInitialBr, htmlBr, m.EntryBrotliBytes, m.CSSBrotliBytes)
+	}
+
+	// Verify preload hint in index.html.
+	if !strings.Contains(string(files1["index.html"]), `<link rel="modulepreload" href="`+m.EntryJS+`"`) {
+		t.Errorf("index.html missing modulepreload hint for %s:\n%s", m.EntryJS, files1["index.html"])
+	}
+
+	// Verify CLI summary reports both total bytes and initial compressed transfer.
+	summary := formatBuildSummary(res1)
+	if !strings.Contains(summary, "total=") || !strings.Contains(summary, "initial_br=") {
+		t.Errorf("build summary missing total/initial_br: %s", summary)
+	}
+}
+
+func TestBuildContentAddressedCacheHitInvalidationAndEviction(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, ".spa-cache")
+	writeTestFile(t, filepath.Join(root, "package.json"), `{"name":"cache-app","version":"1.0.0"}`)
+	writeTestFile(t, filepath.Join(root, "src", "main.ts"), `console.log("VERSION_1");`)
+
+	// 1) Cold build populates cache.
+	res1, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist",
+		CacheDir: cacheDir,
+		Compress: true,
+	})
+	if err != nil {
+		t.Fatalf("cold build failed: %v", err)
+	}
+	if res1.CacheHit {
+		t.Fatal("first build should be a cache miss")
+	}
+	coldFiles := collectDirFiles(t, res1.OutDir)
+
+	// Remove dist completely to prove cache hit restores the entire dist/ tree.
+	if err := os.RemoveAll(res1.OutDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2) Identical build -> cache hit, atomic restore, exact files restored.
+	res2, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist",
+		CacheDir: cacheDir,
+		Compress: true,
+	})
+	if err != nil {
+		t.Fatalf("cached build failed: %v", err)
+	}
+	if !res2.CacheHit {
+		t.Fatal("second identical build should be a cache hit")
+	}
+	if res2.Manifest.InputHash != res1.Manifest.InputHash {
+		t.Fatalf("cache hit inputHash = %s, want %s", res2.Manifest.InputHash, res1.Manifest.InputHash)
+	}
+	hitSummary := formatBuildSummary(res2)
+	if !strings.HasPrefix(hitSummary, "spa build cache hit in ") || !strings.Contains(hitSummary, "(hash="+shortHash(res2.Manifest.InputHash)+")") {
+		t.Errorf("unexpected cache hit summary: %s", hitSummary)
+	}
+	restoredFiles := collectDirFiles(t, res2.OutDir)
+	if len(restoredFiles) != len(coldFiles) {
+		t.Fatalf("restored file count = %d, want %d", len(restoredFiles), len(coldFiles))
+	}
+	for rel, b := range coldFiles {
+		if !bytes.Equal(restoredFiles[rel], b) {
+			t.Fatalf("restored file %s does not match cold build", rel)
+		}
+	}
+
+	// 3) NoCache forces cold build even when cache entry exists.
+	resNoCache, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist",
+		CacheDir: cacheDir,
+		Compress: true,
+		NoCache:  true,
+	})
+	if err != nil {
+		t.Fatalf("no-cache build failed: %v", err)
+	}
+	if resNoCache.CacheHit {
+		t.Fatal("NoCache=true must bypass build cache")
+	}
+
+	// 4) Editing source file invalidates cache and triggers full rebuild.
+	writeTestFile(t, filepath.Join(root, "src", "main.ts"), `console.log("VERSION_2");`)
+	res3, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist",
+		CacheDir: cacheDir,
+		Compress: true,
+	})
+	if err != nil {
+		t.Fatalf("build after edit failed: %v", err)
+	}
+	if res3.CacheHit {
+		t.Fatal("build after editing src/main.ts must be a cache miss")
+	}
+	if res3.Manifest.InputHash == res1.Manifest.InputHash {
+		t.Fatal("inputHash did not change after editing src/main.ts")
+	}
+
+	// 5) Create 3 more unique versions (total 5 distinct hashes) and verify eviction keeps latest 3.
+	var latestHash string
+	for _, v := range []string{"VERSION_3", "VERSION_4", "VERSION_5"} {
+		time.Sleep(15 * time.Millisecond)
+		writeTestFile(t, filepath.Join(root, "src", "main.ts"), `console.log("`+v+`");`)
+		r, err := RunBuild(BuildOptions{
+			Root:     root,
+			OutDir:   "dist",
+			CacheDir: cacheDir,
+			Compress: true,
+		})
+		if err != nil {
+			t.Fatalf("build %s failed: %v", v, err)
+		}
+		latestHash = r.Manifest.InputHash
+	}
+
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatalf("read cache dir: %v", err)
+	}
+	validCount := 0
+	hasLatest := false
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			validCount++
+			if e.Name() == latestHash {
+				hasLatest = true
+			}
+		}
+	}
+	if validCount > maxBuildCacheEntries {
+		t.Errorf("cache dir retained %d entries, want <= %d", validCount, maxBuildCacheEntries)
+	}
+	if !hasLatest {
+		t.Errorf("cache eviction removed latest entry %s", latestHash)
+	}
+}
+
+func TestBuildNativeMDXCompiler(t *testing.T) {
+	root := t.TempDir()
+	nm := filepath.Join(root, "node_modules")
+
+	// Minimal offline React 19 jsx-runtime.
+	writeTestFile(t, filepath.Join(nm, "react", "package.json"), `{"name":"react","version":"19.0.0","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}`)
+	writeTestFile(t, filepath.Join(nm, "react", "index.js"), `export const createElement = (t, p, ...c) => ({ t, p, c });`)
+	writeTestFile(t, filepath.Join(nm, "react", "jsx-runtime.js"), `export const jsx = (t, p) => ({ t, p }); export const jsxs = jsx; export const Fragment = Symbol("Fragment");`)
+
+	writeTestFile(t, filepath.Join(root, "src", "Badge.tsx"), `
+export function Badge({ label, count }: { label: string; count: number }) {
+  return <span data-badge={label}>{count}</span>;
+}
+`)
+
+	writeTestFile(t, filepath.Join(root, "src", "guide.mdx"), `---
+title: "Hanzo SPA Compiler v2"
+description: "Native Go MDX without Node"
+tags:
+  - go
+  - mdx
+draft: false
+order: 2
+---
+import {
+  Badge,
+} from "./Badge";
+
+export const customBanner = "MDX_EXPLICIT_EXPORT_OK";
+
+# Hanzo Compiler
+
+Welcome to ~~legacy~~ **native** builds at https://hanzo.ai!
+
+<Badge label="v2" count={42} />
+
+## Getting Started
+
+| Engine | Target |
+| :--- | ---: |
+| esbuild | ES2022 |
+| goldmark | GFM |
+
+`+"```ts title=\"boot.ts\" showLineNumbers\nexport const insideFence = \"FENCED_CODE_PRESERVED\";\nconst x = 1 + 2;\n```"+`
+`)
+
+	writeTestFile(t, filepath.Join(root, "src", "main.tsx"), `
+import Guide, { frontmatter, title, description, customBanner } from "./guide.mdx";
+
+const CustomH1 = (p: any) => <h1 data-custom="1" {...p} />;
+export const rendered = {
+  frontmatter,
+  title,
+  description,
+  customBanner,
+  tree: Guide({ components: { h1: CustomH1 } }),
+};
+console.log(rendered);
+`)
+
+	res, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist",
+		Compress: false,
+		NoCache:  true,
+	})
+	if err != nil {
+		t.Fatalf("RunBuild with .mdx failed: %v", err)
+	}
+
+	jsPath := publicURLToDiskPath(res.OutDir, "/", res.Manifest.EntryJS)
+	rawJS, err := os.ReadFile(jsPath)
+	if err != nil {
+		t.Fatalf("read built js: %v", err)
+	}
+	js := string(rawJS)
+
+	for _, want := range []string{
+		"Hanzo SPA Compiler v2",
+		"Native Go MDX without Node",
+		"MDX_EXPLICIT_EXPORT_OK",
+		"hanzo-compiler",
+		"getting-started",
+		"language-ts",
+		`title="boot.ts" showLineNumbers`,
+		"FENCED_CODE_PRESERVED",
+		"https://hanzo.ai",
+		"data-badge",
+		"thead",
+		"tbody",
+		"textAlign",
+		"del",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("MDX compiled bundle missing %q\n%s", want, js)
+		}
+	}
+
+	// Verify frontmatter collision avoidance directly in compileMDX:
+	// explicit `export const title = ...` must not collide with frontmatter `title`.
+	compiled, err := compileMDX([]byte("---\ntitle: FromFrontmatter\ndescription: Kept\n---\nexport const title = \"FromExport\";\n\n# Heading\n"))
+	if err != nil {
+		t.Fatalf("compileMDX collision test: %v", err)
+	}
+	if strings.Count(compiled, "export const title =") != 1 {
+		t.Errorf("expected exactly 1 `export const title =`, got:\n%s", compiled)
+	}
+	if !strings.Contains(compiled, `export const description = "Kept";`) {
+		t.Errorf("expected non-colliding frontmatter export description:\n%s", compiled)
+	}
+}
+
+func TestBuildSourceMapsWasmAndWebWorker(t *testing.T) {
+	root := t.TempDir()
+	// Minimal valid 8-byte WASM binary header (\0asm + version 1).
+	wasmBytes := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
+	if err := os.MkdirAll(filepath.Join(root, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "src", "math.wasm"), wasmBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(root, "src", "icon.svg"), `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"></svg>`)
+	writeTestFile(t, filepath.Join(root, "src", "font.woff2"), "wOF2_FAKE_FONT_BYTES")
+	writeTestFile(t, filepath.Join(root, "src", "compute.worker.ts"), `
+const factor = 7;
+self.onmessage = (e: MessageEvent) => self.postMessage(Number(e.data) * factor);
+`)
+	writeTestFile(t, filepath.Join(root, "src", "main.ts"), `
+import wasmUrl from "./math.wasm";
+import iconUrl from "./icon.svg";
+import fontUrl from "./font.woff2";
+import ComputeWorker from "./compute.worker.ts?worker";
+import computeWorkerUrl from "./compute.worker.ts?worker&url";
+
+export const assets = { wasmUrl, iconUrl, fontUrl, computeWorkerUrl, worker: new ComputeWorker() };
+console.log(assets);
+`)
+
+	// 1) linked sourcemap + wasm + svg + woff2 + ?worker
+	resLinked, err := RunBuild(BuildOptions{
+		Root:      root,
+		OutDir:    "dist-linked",
+		SourceMap: "linked",
+		Compress:  true,
+		NoCache:   true,
+	})
+	if err != nil {
+		t.Fatalf("linked build failed: %v", err)
+	}
+	entryDisk := publicURLToDiskPath(resLinked.OutDir, "/", resLinked.Manifest.EntryJS)
+	if _, err := os.Stat(entryDisk + ".map"); err != nil {
+		t.Fatalf("linked sourcemap missing %s.map: %v", entryDisk, err)
+	}
+	entryJS, err := os.ReadFile(entryDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(entryJS), "//# sourceMappingURL=") {
+		t.Error("linked sourcemap mode must emit //# sourceMappingURL= comment")
+	}
+
+	// Verify WASM, SVG, WOFF2 emitted under /assets/media/ and Worker under /assets/workers/.
+	var foundWasm, foundSvg, foundFont, foundWorker bool
+	for _, a := range resLinked.Manifest.Assets {
+		switch {
+		case strings.HasPrefix(a, "/assets/media/math-") && strings.HasSuffix(a, ".wasm"):
+			foundWasm = true
+			wasmDisk := publicURLToDiskPath(resLinked.OutDir, "/", a)
+			if _, err := os.Stat(wasmDisk + ".br"); err != nil {
+				t.Errorf("expected precompressed .wasm.br at %s.br: %v", wasmDisk, err)
+			}
+		case strings.HasPrefix(a, "/assets/media/icon-") && strings.HasSuffix(a, ".svg"):
+			foundSvg = true
+		case strings.HasPrefix(a, "/assets/media/font-") && strings.HasSuffix(a, ".woff2"):
+			foundFont = true
+		case strings.HasPrefix(a, "/assets/workers/compute-") && strings.HasSuffix(a, ".js"):
+			foundWorker = true
+			workerDisk := publicURLToDiskPath(resLinked.OutDir, "/", a)
+			wBytes, err := os.ReadFile(workerDisk)
+			if err != nil {
+				t.Fatalf("read worker bundle %s: %v", workerDisk, err)
+			}
+			if !strings.Contains(string(wBytes), "postMessage") {
+				t.Errorf("worker bundle missing postMessage: %s", wBytes)
+			}
+		}
+	}
+	if !foundWasm || !foundSvg || !foundFont || !foundWorker {
+		t.Errorf("missing expected emitted assets (wasm=%v svg=%v font=%v worker=%v) in %v",
+			foundWasm, foundSvg, foundFont, foundWorker, resLinked.Manifest.Assets)
+	}
+
+	// 2) external sourcemap -> .map exists, NO sourceMappingURL comment in JS.
+	resExt, err := RunBuild(BuildOptions{
+		Root:      root,
+		OutDir:    "dist-external",
+		SourceMap: "external",
+		Compress:  false,
+		NoCache:   true,
+	})
+	if err != nil {
+		t.Fatalf("external sourcemap build failed: %v", err)
+	}
+	extDisk := publicURLToDiskPath(resExt.OutDir, "/", resExt.Manifest.EntryJS)
+	if _, err := os.Stat(extDisk + ".map"); err != nil {
+		t.Fatalf("external sourcemap missing .map: %v", err)
+	}
+	extJS, _ := os.ReadFile(extDisk)
+	if strings.Contains(string(extJS), "//# sourceMappingURL=") {
+		t.Error("external sourcemap mode must not append sourceMappingURL to entry JS")
+	}
+
+	// 3) inline sourcemap -> no .map file, inline base64 sourceMappingURL in JS.
+	resInline, err := RunBuild(BuildOptions{
+		Root:      root,
+		OutDir:    "dist-inline",
+		SourceMap: "inline",
+		Compress:  false,
+		NoCache:   true,
+	})
+	if err != nil {
+		t.Fatalf("inline sourcemap build failed: %v", err)
+	}
+	inlineDisk := publicURLToDiskPath(resInline.OutDir, "/", resInline.Manifest.EntryJS)
+	if _, err := os.Stat(inlineDisk + ".map"); !os.IsNotExist(err) {
+		t.Error("inline sourcemap mode must not emit external .map file")
+	}
+	inlineJS, _ := os.ReadFile(inlineDisk)
+	if !strings.Contains(string(inlineJS), "//# sourceMappingURL=data:application/json;base64,") {
+		t.Error("inline sourcemap mode must embed base64 sourceMappingURL")
+	}
+
+	// 4) invalid sourcemap mode returns error.
+	if _, err := RunBuild(BuildOptions{Root: root, OutDir: "dist-bad", SourceMap: "bogus"}); err == nil {
+		t.Error("expected error for invalid -sourcemap mode")
 	}
 }

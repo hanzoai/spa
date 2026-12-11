@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,6 +18,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -32,6 +35,9 @@ type BuildOptions struct {
 	PublicDir string
 	HTMLFile  string
 	Aliases   map[string]string
+	SourceMap string
+	CacheDir  string
+	NoCache   bool
 	Compress  bool
 	Dev       bool
 }
@@ -76,21 +82,42 @@ func normalizeBasePath(raw string) string {
 	return "/" + trimmed + "/"
 }
 
-// BuildManifest is written to <out>/build-manifest.json after every production build.
-type BuildManifest struct {
-	EntryJS       string   `json:"entryJs"`
-	CSS           []string `json:"css"`
-	Assets        []string `json:"assets"`
-	AssetCount    int      `json:"assetCount"`
-	TotalBytes    int64    `json:"totalBytes"`
-	Precompressed int      `json:"precompressed"`
-	DurationMs    int64    `json:"durationMs"`
+// ChunkInfo records exact raw and compressed byte sizes for an emitted JS/CSS chunk.
+type ChunkInfo struct {
+	Path string `json:"path"`
+	Raw  int64  `json:"raw"`
+	Br   int64  `json:"br"`
+	Gz   int64  `json:"gz"`
 }
 
-// BuildResult summarizes a completed build.
+// BuildManifest is written to <out>/build-manifest.json after every production build.
+// All lists are sorted deterministically and wall-clock fields (e.g. durationMs,
+// builtAt) are intentionally omitted so identical builds produce byte-for-byte
+// identical dist/ trees.
+type BuildManifest struct {
+	EntryJS                    string      `json:"entryJs"`
+	CSS                        []string    `json:"css"`
+	Assets                     []string    `json:"assets"`
+	AssetCount                 int         `json:"assetCount"`
+	EntryBytes                 int64       `json:"entryBytes"`
+	EntryBrotliBytes           int64       `json:"entryBrotliBytes"`
+	EntryGzipBytes             int64       `json:"entryGzipBytes"`
+	CSSBytes                   int64       `json:"cssBytes"`
+	CSSBrotliBytes             int64       `json:"cssBrotliBytes"`
+	InitialTransferBrotliBytes int64       `json:"initialTransferBrotliBytes"`
+	TotalBytes                 int64       `json:"totalBytes"`
+	Precompressed              int         `json:"precompressed"`
+	Chunks                     []ChunkInfo `json:"chunks"`
+	InputHash                  string      `json:"inputHash"`
+}
+
+// BuildResult summarizes a completed build. Wall-clock timing is exposed on
+// BuildResult for CLI reporting without polluting deterministic build-manifest.json.
 type BuildResult struct {
-	OutDir   string
-	Manifest BuildManifest
+	OutDir     string
+	Manifest   BuildManifest
+	DurationMs int64
+	CacheHit   bool
 }
 
 type esbuildMetafile struct {
@@ -105,6 +132,8 @@ func runBuildCLI(args []string) {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
 	var opts BuildOptions
 	var aliases aliasFlag
+	var useCache bool
+	var noCache bool
 	fs.StringVar(&opts.Root, "root", ".", "Project root directory")
 	fs.StringVar(&opts.Entry, "entry", "", "Entry file (auto-detects index.html script or src/main.tsx, src/index.tsx, src/main.ts, src/index.ts)")
 	fs.StringVar(&opts.OutDir, "out", "dist", "Output directory")
@@ -113,30 +142,51 @@ func runBuildCLI(args []string) {
 	fs.StringVar(&opts.PublicDir, "public", "", "Static public directory to copy into out (defaults to <root>/public if present)")
 	fs.StringVar(&opts.HTMLFile, "html", "", "Custom HTML template file (defaults to <root>/index.html if present)")
 	fs.Var(&aliases, "alias", "Repeatable module alias mapping from=to (relative paths resolve against -root)")
+	fs.StringVar(&opts.SourceMap, "sourcemap", "none", "Source map mode: none, linked, external, inline")
+	fs.BoolVar(&useCache, "cache", true, "Enable content-addressed build cache")
+	fs.BoolVar(&noCache, "no-cache", false, "Disable content-addressed build cache (force cold build)")
+	fs.StringVar(&opts.CacheDir, "cache-dir", "", "Build cache directory (defaults to <root>/.spa-cache)")
 	fs.BoolVar(&opts.Compress, "compress", true, "Precompress static assets with gzip (.gz) and brotli (.br)")
 	_ = fs.Parse(args)
 	if len(aliases) > 0 {
 		opts.Aliases = map[string]string(aliases)
 	}
+	opts.NoCache = !useCache || noCache
 
 	res, err := RunBuild(opts)
 	if err != nil {
 		log.Fatalf("spa build: %v", err)
 	}
-	fmt.Printf("spa build complete in %dms -> %s (entry=%s, css=%d, assets=%d, bytes=%d, precompressed=%d)\n",
-		res.Manifest.DurationMs,
+	fmt.Println(formatBuildSummary(res))
+}
+
+func formatBuildSummary(res *BuildResult) string {
+	if res.CacheHit {
+		return fmt.Sprintf("spa build cache hit in %dms (hash=%s) -> %s (total=%dB, initial_br=%dB)",
+			res.DurationMs,
+			shortHash(res.Manifest.InputHash),
+			res.OutDir,
+			res.Manifest.TotalBytes,
+			res.Manifest.InitialTransferBrotliBytes,
+		)
+	}
+	return fmt.Sprintf("spa build complete in %dms -> %s (entry=%s, css=%d, assets=%d, total=%dB, initial_br=%dB, precompressed=%d, hash=%s)",
+		res.DurationMs,
 		res.OutDir,
 		res.Manifest.EntryJS,
 		len(res.Manifest.CSS),
 		res.Manifest.AssetCount,
 		res.Manifest.TotalBytes,
+		res.Manifest.InitialTransferBrotliBytes,
 		res.Manifest.Precompressed,
+		shortHash(res.Manifest.InputHash),
 	)
 }
 
 // RunBuild executes a full production build using native Go esbuild + @hanzo/gui
-// single-instance resolution, HTML shell generation, runtime config, manifest,
-// and optional gzip+brotli precompression.
+// single-instance resolution, native MDX compilation, content-addressed caching,
+// HTML shell generation, runtime config, deterministic manifest, and optional
+// gzip+brotli precompression.
 func RunBuild(opts BuildOptions) (*BuildResult, error) {
 	started := time.Now()
 	cfg, err := resolveBuildConfig(opts)
@@ -147,6 +197,25 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 	if cfg.outDir == "/" || cfg.outDir == cfg.absRoot || strings.HasPrefix(cfg.absRoot, cfg.outDir+string(os.PathSeparator)) {
 		return nil, fmt.Errorf("refusing to clean unsafe outdir %q (overlaps project root %q)", cfg.outDir, cfg.absRoot)
 	}
+
+	inputHash, err := computeBuildInputHash(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("compute input hash: %w", err)
+	}
+
+	if !opts.NoCache {
+		if cachedManifest, hit, err := tryRestoreCache(cfg.cacheDir, inputHash, cfg.outDir); err != nil {
+			log.Printf("spa build: cache restore failed (%v); falling back to full build", err)
+		} else if hit {
+			return &BuildResult{
+				OutDir:     cfg.outDir,
+				Manifest:   *cachedManifest,
+				DurationMs: time.Since(started).Milliseconds(),
+				CacheHit:   true,
+			}, nil
+		}
+	}
+
 	if err := os.RemoveAll(cfg.outDir); err != nil {
 		return nil, fmt.Errorf("clean outdir: %w", err)
 	}
@@ -158,7 +227,8 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		return nil, err
 	}
 
-	esOpts := createEsbuildOptions(cfg)
+	workerTracker := newWorkerAssetTracker()
+	esOpts := createEsbuildOptionsWithTracker(cfg, workerTracker)
 	result := api.Build(esOpts)
 	if len(result.Errors) > 0 {
 		return nil, formatEsbuildErrors(result.Errors)
@@ -168,6 +238,14 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// Merge any emitted ?worker assets deterministically.
+	for _, wa := range workerTracker.list() {
+		assets = append(assets, wa.pubURL)
+		totalBytes += wa.bytes
+	}
+	sort.Strings(cssEntries)
+	sort.Strings(assets)
 
 	if err := writeBuildConfig(cfg.outDir); err != nil {
 		return nil, fmt.Errorf("write config.json: %w", err)
@@ -196,15 +274,11 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		precompressed = n
 	}
 
-	manifest := BuildManifest{
-		EntryJS:       jsEntry,
-		CSS:           cssEntries,
-		Assets:        assets,
-		AssetCount:    len(assets),
-		TotalBytes:    totalBytes,
-		Precompressed: precompressed,
-		DurationMs:    time.Since(started).Milliseconds(),
+	manifest, err := buildDeterministicManifest(cfg, jsEntry, cssEntries, assets, totalBytes, precompressed, inputHash)
+	if err != nil {
+		return nil, err
 	}
+
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return nil, err
@@ -214,22 +288,185 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		return nil, fmt.Errorf("write build-manifest.json: %w", err)
 	}
 
+	if !opts.NoCache {
+		if err := saveBuildCache(cfg.cacheDir, inputHash, cfg.outDir); err != nil {
+			log.Printf("spa build: save cache failed: %v", err)
+		}
+	}
+
 	return &BuildResult{
-		OutDir:   cfg.outDir,
-		Manifest: manifest,
+		OutDir:     cfg.outDir,
+		Manifest:   manifest,
+		DurationMs: time.Since(started).Milliseconds(),
+		CacheHit:   false,
 	}, nil
 }
 
+func buildDeterministicManifest(
+	cfg resolvedBuildConfig,
+	jsEntry string,
+	cssEntries []string,
+	assets []string,
+	totalBytes int64,
+	precompressed int,
+	inputHash string,
+) (BuildManifest, error) {
+	if cssEntries == nil {
+		cssEntries = []string{}
+	}
+	if assets == nil {
+		assets = []string{}
+	}
+	sort.Strings(cssEntries)
+	sort.Strings(assets)
+
+	entryDisk := publicURLToDiskPath(cfg.outDir, cfg.basePath, jsEntry)
+	entryRaw, entryBr, entryGz, err := measureAssetSizes(entryDisk)
+	if err != nil {
+		return BuildManifest{}, fmt.Errorf("measure entry %s: %w", jsEntry, err)
+	}
+
+	var cssRawTotal, cssBrTotal int64
+	for _, cssURL := range cssEntries {
+		cssDisk := publicURLToDiskPath(cfg.outDir, cfg.basePath, cssURL)
+		raw, br, _, err := measureAssetSizes(cssDisk)
+		if err != nil {
+			return BuildManifest{}, fmt.Errorf("measure css %s: %w", cssURL, err)
+		}
+		cssRawTotal += raw
+		cssBrTotal += br
+	}
+
+	_, htmlBr, _, err := measureAssetSizes(filepath.Join(cfg.outDir, "index.html"))
+	if err != nil {
+		return BuildManifest{}, fmt.Errorf("measure index.html: %w", err)
+	}
+
+	chunks := make([]ChunkInfo, 0, len(assets))
+	for _, assetURL := range assets {
+		ext := strings.ToLower(filepath.Ext(assetURL))
+		if ext != ".js" && ext != ".mjs" && ext != ".css" {
+			continue
+		}
+		disk := publicURLToDiskPath(cfg.outDir, cfg.basePath, assetURL)
+		raw, br, gz, err := measureAssetSizes(disk)
+		if err != nil {
+			return BuildManifest{}, fmt.Errorf("measure chunk %s: %w", assetURL, err)
+		}
+		chunks = append(chunks, ChunkInfo{
+			Path: assetURL,
+			Raw:  raw,
+			Br:   br,
+			Gz:   gz,
+		})
+	}
+	sort.Slice(chunks, func(i, j int) bool {
+		return chunks[i].Path < chunks[j].Path
+	})
+
+	return BuildManifest{
+		EntryJS:                    jsEntry,
+		CSS:                        cssEntries,
+		Assets:                     assets,
+		AssetCount:                 len(assets),
+		EntryBytes:                 entryRaw,
+		EntryBrotliBytes:           entryBr,
+		EntryGzipBytes:             entryGz,
+		CSSBytes:                   cssRawTotal,
+		CSSBrotliBytes:             cssBrTotal,
+		InitialTransferBrotliBytes: htmlBr + entryBr + cssBrTotal,
+		TotalBytes:                 totalBytes,
+		Precompressed:              precompressed,
+		Chunks:                     chunks,
+		InputHash:                  inputHash,
+	}, nil
+}
+
+func publicURLToDiskPath(outDir, basePath, pubURL string) string {
+	normBase := normalizeBasePath(basePath)
+	rel := strings.TrimPrefix(pubURL, normBase)
+	rel = strings.TrimPrefix(rel, "/")
+	return filepath.Join(outDir, filepath.FromSlash(rel))
+}
+
+func measureAssetSizes(diskPath string) (rawBytes, brBytes, gzBytes int64, err error) {
+	fi, err := os.Stat(diskPath)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	rawBytes = fi.Size()
+
+	haveBr := false
+	if bfi, err := os.Stat(diskPath + ".br"); err == nil && !bfi.IsDir() {
+		brBytes = bfi.Size()
+		haveBr = true
+	}
+	haveGz := false
+	if gfi, err := os.Stat(diskPath + ".gz"); err == nil && !gfi.IsDir() {
+		gzBytes = gfi.Size()
+		haveGz = true
+	}
+	if haveBr && haveGz {
+		return rawBytes, brBytes, gzBytes, nil
+	}
+
+	raw, err := os.ReadFile(diskPath)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if !haveBr {
+		b, err := compressBrotliBytes(raw)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		brBytes = int64(len(b))
+	}
+	if !haveGz {
+		g, err := compressGzipBytes(raw)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		gzBytes = int64(len(g))
+	}
+	return rawBytes, brBytes, gzBytes, nil
+}
+
 type resolvedBuildConfig struct {
-	absRoot      string
-	entryPath    string
-	outDir       string
-	basePath     string
-	publicDir    string
-	title        string
-	htmlTemplate string
-	aliases      map[string]string
-	dev          bool
+	absRoot       string
+	entryPath     string
+	outDir        string
+	cacheDir      string
+	basePath      string
+	publicDir     string
+	title         string
+	htmlTemplate  string
+	aliases       map[string]string
+	sourceMap     api.SourceMap
+	sourceMapMode string
+	compress      bool
+	dev           bool
+}
+
+func parseSourceMap(mode string, isDev bool) (api.SourceMap, string, error) {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	if norm == "" {
+		if isDev {
+			return api.SourceMapInline, "inline", nil
+		}
+		return api.SourceMapNone, "none", nil
+	}
+	switch norm {
+	case "none", "false", "off":
+		return api.SourceMapNone, "none", nil
+	case "linked", "true":
+		return api.SourceMapLinked, "linked", nil
+	case "external":
+		return api.SourceMapExternal, "external", nil
+	case "inline":
+		return api.SourceMapInline, "inline", nil
+	default:
+		return api.SourceMapNone, "", fmt.Errorf("invalid -sourcemap mode %q (expected none, linked, external, inline)", mode)
+	}
 }
 
 func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
@@ -240,6 +477,11 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return resolvedBuildConfig{}, fmt.Errorf("resolve root: %w", err)
+	}
+
+	sm, smMode, err := parseSourceMap(opts.SourceMap, opts.Dev)
+	if err != nil {
+		return resolvedBuildConfig{}, err
 	}
 
 	var htmlTemplate string
@@ -274,6 +516,14 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 	}
 	outDir = filepath.Clean(outDir)
 
+	cacheDir := opts.CacheDir
+	if cacheDir == "" {
+		cacheDir = filepath.Join(absRoot, ".spa-cache")
+	} else if !filepath.IsAbs(cacheDir) {
+		cacheDir = filepath.Join(absRoot, cacheDir)
+	}
+	cacheDir = filepath.Clean(cacheDir)
+
 	publicDir := opts.PublicDir
 	if publicDir == "" {
 		candidate := filepath.Join(absRoot, "public")
@@ -293,15 +543,19 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 	}
 
 	return resolvedBuildConfig{
-		absRoot:      absRoot,
-		entryPath:    entryPath,
-		outDir:       outDir,
-		basePath:     normalizeBasePath(opts.BasePath),
-		publicDir:    publicDir,
-		title:        detectTitle(absRoot, opts.Title),
-		htmlTemplate: htmlTemplate,
-		aliases:      aliases,
-		dev:          opts.Dev,
+		absRoot:       absRoot,
+		entryPath:     entryPath,
+		outDir:        outDir,
+		cacheDir:      cacheDir,
+		basePath:      normalizeBasePath(opts.BasePath),
+		publicDir:     publicDir,
+		title:         detectTitle(absRoot, opts.Title),
+		htmlTemplate:  htmlTemplate,
+		aliases:       aliases,
+		sourceMap:     sm,
+		sourceMapMode: smMode,
+		compress:      opts.Compress,
+		dev:           opts.Dev,
 	}, nil
 }
 
@@ -365,18 +619,171 @@ func detectTitle(absRoot, explicit string) string {
 	return "Hanzo"
 }
 
+type emittedWorkerAsset struct {
+	pubURL string
+	bytes  int64
+}
+
+type workerAssetTracker struct {
+	mu    sync.Mutex
+	items map[string]int64
+}
+
+func newWorkerAssetTracker() *workerAssetTracker {
+	return &workerAssetTracker{items: make(map[string]int64)}
+}
+
+func (t *workerAssetTracker) record(pubURL string, size int64) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.items[pubURL] = size
+	t.mu.Unlock()
+}
+
+func (t *workerAssetTracker) list() []emittedWorkerAsset {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	keys := make([]string, 0, len(t.items))
+	for k := range t.items {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]emittedWorkerAsset, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, emittedWorkerAsset{pubURL: k, bytes: t.items[k]})
+	}
+	return out
+}
+
+// workerPlugin supports Vite-compatible `?worker` and `?worker&url` imports by
+// bundling the target module as a standalone ES module under assets/workers/
+// and returning either a pre-wired Worker subclass or the hashed worker URL.
+func workerPlugin(cfg resolvedBuildConfig, tracker *workerAssetTracker) api.Plugin {
+	return api.Plugin{
+		Name: "hanzo-spa-worker",
+		Setup: func(build api.PluginBuild) {
+			build.OnResolve(api.OnResolveOptions{Filter: `\?worker(?:&url)?$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+				urlOnly := strings.HasSuffix(args.Path, "?worker&url")
+				cleanPath := strings.TrimSuffix(strings.TrimSuffix(args.Path, "?worker&url"), "?worker")
+
+				baseDir := args.ResolveDir
+				if baseDir == "" {
+					baseDir = cfg.absRoot
+				}
+				var candidate string
+				if strings.HasPrefix(cleanPath, "~/") {
+					candidate = filepath.Join(cfg.absRoot, "src", filepath.FromSlash(strings.TrimPrefix(cleanPath, "~/")))
+				} else if filepath.IsAbs(cleanPath) {
+					candidate = cleanPath
+				} else {
+					candidate = filepath.Join(baseDir, filepath.FromSlash(cleanPath))
+				}
+				resolved, ok := resolveFilePath(candidate)
+				if !ok {
+					return api.OnResolveResult{}, fmt.Errorf("cannot resolve worker %q from %s", args.Path, baseDir)
+				}
+				return api.OnResolveResult{
+					Path:       resolved,
+					Namespace:  "spa-worker",
+					PluginData: urlOnly,
+				}, nil
+			})
+
+			build.OnLoad(api.OnLoadOptions{Filter: `.*`, Namespace: "spa-worker"}, func(args api.OnLoadArgs) (api.OnLoadResult, error) {
+				urlOnly, _ := args.PluginData.(bool)
+				workerSM := api.SourceMapNone
+				if cfg.sourceMap == api.SourceMapInline {
+					workerSM = api.SourceMapInline
+				}
+				wRes := api.Build(api.BuildOptions{
+					EntryPoints:       []string{args.Path},
+					Bundle:            true,
+					Format:            api.FormatESModule,
+					Platform:          api.PlatformBrowser,
+					Target:            api.ES2022,
+					JSX:               api.JSXAutomatic,
+					MinifyWhitespace:  !cfg.dev,
+					MinifyIdentifiers: !cfg.dev,
+					MinifySyntax:      !cfg.dev,
+					Sourcemap:         workerSM,
+					Write:             false,
+					AbsWorkingDir:     cfg.absRoot,
+					ResolveExtensions: []string{".web.tsx", ".web.ts", ".web.jsx", ".web.js", ".tsx", ".ts", ".jsx", ".js", ".mdx", ".json"},
+					Conditions:        []string{"browser", "module", "import", "default"},
+					MainFields:        []string{"browser", "module", "main"},
+					Plugins:           []api.Plugin{hanzoGuiPlugin(cfg.absRoot, cfg.aliases), mdxPlugin()},
+				})
+				if len(wRes.Errors) > 0 {
+					return api.OnLoadResult{}, formatEsbuildErrors(wRes.Errors)
+				}
+				if len(wRes.OutputFiles) == 0 {
+					return api.OnLoadResult{}, fmt.Errorf("worker build produced no output for %s", args.Path)
+				}
+				workerBytes := wRes.OutputFiles[0].Contents
+				baseName := strings.TrimSuffix(filepath.Base(args.Path), filepath.Ext(args.Path))
+				baseName = strings.TrimSuffix(baseName, ".worker")
+				if baseName == "" {
+					baseName = "worker"
+				}
+				fileName := baseName + ".js"
+				if !cfg.dev {
+					sum := sha256.Sum256(workerBytes)
+					fileName = fmt.Sprintf("%s-%s.js", baseName, strings.ToUpper(hex.EncodeToString(sum[:4])))
+				}
+
+				workersDir := filepath.Join(cfg.outDir, "assets", "workers")
+				if err := os.MkdirAll(workersDir, 0o755); err != nil {
+					return api.OnLoadResult{}, err
+				}
+				diskPath := filepath.Join(workersDir, fileName)
+				if err := os.WriteFile(diskPath, workerBytes, 0o644); err != nil {
+					return api.OnLoadResult{}, err
+				}
+
+				pubURL := normalizeBasePath(cfg.basePath) + "assets/workers/" + fileName
+				tracker.record(pubURL, int64(len(workerBytes)))
+
+				urlJSON, _ := json.Marshal(pubURL)
+				var wrapper string
+				if urlOnly {
+					wrapper = fmt.Sprintf("export default %s;\n", string(urlJSON))
+				} else {
+					wrapper = fmt.Sprintf(`export default class SpaWorker extends Worker {
+  constructor(options) {
+    super(%s, { type: "module", ...options });
+  }
+}
+`, string(urlJSON))
+				}
+				return api.OnLoadResult{
+					Contents:   &wrapper,
+					Loader:     api.LoaderJS,
+					WatchFiles: []string{args.Path},
+				}, nil
+			})
+		},
+	}
+}
+
 func createEsbuildOptions(cfg resolvedBuildConfig) api.BuildOptions {
+	return createEsbuildOptionsWithTracker(cfg, nil)
+}
+
+func createEsbuildOptionsWithTracker(cfg resolvedBuildConfig, tracker *workerAssetTracker) api.BuildOptions {
 	entryNames := "[name]-[hash]"
 	nodeEnv := `"production"`
 	isDev := "false"
 	isProd := "true"
-	sourcemap := api.SourceMapNone
 	if cfg.dev {
 		entryNames = "[name]"
 		nodeEnv = `"development"`
 		isDev = "true"
 		isProd = "false"
-		sourcemap = api.SourceMapInline
 	}
 
 	basePath := normalizeBasePath(cfg.basePath)
@@ -402,11 +809,11 @@ func createEsbuildOptions(cfg resolvedBuildConfig) api.BuildOptions {
 		MinifyWhitespace:  !cfg.dev,
 		MinifyIdentifiers: !cfg.dev,
 		MinifySyntax:      !cfg.dev,
-		Sourcemap:         sourcemap,
+		Sourcemap:         cfg.sourceMap,
 		Metafile:          true,
 		Write:             true,
 		AbsWorkingDir:     cfg.absRoot,
-		ResolveExtensions: []string{".web.tsx", ".web.ts", ".web.jsx", ".web.js", ".tsx", ".ts", ".jsx", ".js", ".json"},
+		ResolveExtensions: []string{".web.tsx", ".web.ts", ".web.jsx", ".web.js", ".tsx", ".ts", ".jsx", ".js", ".mdx", ".json"},
 		Conditions:        []string{"browser", "module", "import", "default"},
 		MainFields:        []string{"browser", "module", "main"},
 		Define: map[string]string{
@@ -435,7 +842,11 @@ func createEsbuildOptions(cfg resolvedBuildConfig) api.BuildOptions {
 			".ico":   api.LoaderFile,
 			".wasm":  api.LoaderFile,
 		},
-		Plugins: []api.Plugin{hanzoGuiPlugin(cfg.absRoot, cfg.aliases)},
+		Plugins: []api.Plugin{
+			workerPlugin(cfg, tracker),
+			hanzoGuiPlugin(cfg.absRoot, cfg.aliases),
+			mdxPlugin(),
+		},
 	}
 }
 
@@ -942,7 +1353,7 @@ func resolveConditionTarget(val any) string {
 	return ""
 }
 
-var resolveExtensions = []string{".web.tsx", ".web.ts", ".web.jsx", ".web.js", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".css", ".json"}
+var resolveExtensions = []string{".web.tsx", ".web.ts", ".web.jsx", ".web.js", ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".mdx", ".css", ".json"}
 
 func resolveFilePath(candidate string) (string, bool) {
 	if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() {
@@ -1086,9 +1497,12 @@ func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, erro
 	jsEntryJSON, _ := json.Marshal(p.JSEntry)
 	configURLJSON, _ := json.Marshal(basePath + "config.json")
 
-	var cssBuf strings.Builder
+	var headLinksBuf strings.Builder
+	if p.JSEntry != "" {
+		fmt.Fprintf(&headLinksBuf, "    <link rel=\"modulepreload\" href=\"%s\" crossorigin />\n", html.EscapeString(p.JSEntry))
+	}
 	for _, href := range p.CSSEntries {
-		fmt.Fprintf(&cssBuf, "    <link rel=\"stylesheet\" crossorigin href=\"%s\" />\n", html.EscapeString(href))
+		fmt.Fprintf(&headLinksBuf, "    <link rel=\"stylesheet\" crossorigin href=\"%s\" />\n", html.EscapeString(href))
 	}
 
 	bootScript := fmt.Sprintf(`    <script>
@@ -1114,11 +1528,11 @@ func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, erro
 		if basePath != "/" {
 			doc = htmlAssetAttrRE.ReplaceAllString(doc, "${1}=${2}"+basePath+"${3}")
 		}
-		if cssBuf.Len() > 0 {
+		if headLinksBuf.Len() > 0 {
 			if idx := indexCaseInsensitive(doc, "</head>"); idx >= 0 {
-				doc = doc[:idx] + cssBuf.String() + doc[idx:]
+				doc = doc[:idx] + headLinksBuf.String() + doc[idx:]
 			} else {
-				doc = cssBuf.String() + doc
+				doc = headLinksBuf.String() + doc
 			}
 		}
 		if idx := indexCaseInsensitive(doc, "</body>"); idx >= 0 {
@@ -1143,7 +1557,7 @@ func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, erro
 %s
   </body>
 </html>
-`, html.EscapeString(p.Title), cssBuf.String(), bootScript), nil
+`, html.EscapeString(p.Title), headLinksBuf.String(), bootScript), nil
 }
 
 func indexCaseInsensitive(s, sub string) int {
@@ -1161,10 +1575,9 @@ func writeSPAShells(outDir, htmlDoc string) error {
 	return nil
 }
 
-// writeBuildConfig writes <outDir>/config.json from SPA_* env vars (excluding
-// sensitive keys). Always writes at least {"v":1} so /config.json exists on
-// static hosts and can be overridden at startup by `spa serve`.
-func writeBuildConfig(outDir string) error {
+// buildConfigBytes returns the deterministic JSON bytes for config.json derived
+// from non-sensitive SPA_* env vars. Always includes at least {"v":1}.
+func buildConfigBytes(warn bool) []byte {
 	vars := map[string]any{"v": 1}
 	for _, e := range os.Environ() {
 		k, v, ok := strings.Cut(e, "=")
@@ -1172,13 +1585,21 @@ func writeBuildConfig(outDir string) error {
 			continue
 		}
 		if isSensitiveKey(k) {
-			log.Printf("spa: refusing to template %s into browser config.json (looks secret)", k)
+			if warn {
+				log.Printf("spa: refusing to template %s into browser config.json (looks secret)", k)
+			}
 			continue
 		}
 		vars[toCamel(strings.TrimPrefix(k, "SPA_"))] = parseValue(v)
 	}
-	body := marshalSorted(vars)
-	return os.WriteFile(filepath.Join(outDir, "config.json"), body, 0o644)
+	return marshalSorted(vars)
+}
+
+// writeBuildConfig writes <outDir>/config.json from SPA_* env vars (excluding
+// sensitive keys). Always writes at least {"v":1} so /config.json exists on
+// static hosts and can be overridden at startup by `spa serve`.
+func writeBuildConfig(outDir string) error {
+	return os.WriteFile(filepath.Join(outDir, "config.json"), buildConfigBytes(true), 0o644)
 }
 
 func copyStaticAssets(cfg resolvedBuildConfig) error {
@@ -1244,6 +1665,7 @@ var compressibleExtensions = map[string]bool{
 	".css":  true,
 	".json": true,
 	".svg":  true,
+	".wasm": true,
 }
 
 const maxCompressBytes = 8 * 1024 * 1024
@@ -1285,33 +1707,49 @@ func precompressDir(dir string) (int, error) {
 	return count, err
 }
 
-func writeGzipFile(dst string, raw []byte) error {
+func compressGzipBytes(raw []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	w, err := gzip.NewWriterLevel(&buf, 6)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := w.Write(raw); err != nil {
 		_ = w.Close()
-		return err
+		return nil, err
 	}
 	if err := w.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	return os.WriteFile(dst, buf.Bytes(), 0o644)
+	return buf.Bytes(), nil
 }
 
-func writeBrotliFile(dst string, raw []byte) error {
+func compressBrotliBytes(raw []byte) ([]byte, error) {
 	var buf bytes.Buffer
 	w := brotli.NewWriterLevel(&buf, 4)
 	if _, err := w.Write(raw); err != nil {
 		_ = w.Close()
-		return err
+		return nil, err
 	}
 	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeGzipFile(dst string, raw []byte) error {
+	b, err := compressGzipBytes(raw)
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, buf.Bytes(), 0o644)
+	return os.WriteFile(dst, b, 0o644)
+}
+
+func writeBrotliFile(dst string, raw []byte) error {
+	b, err := compressBrotliBytes(raw)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, b, 0o644)
 }
 
 func formatEsbuildErrors(errs []api.Message) error {
