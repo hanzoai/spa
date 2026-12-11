@@ -44,6 +44,8 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
+	"fmt"
 	"log"
 	"mime"
 	"net/http"
@@ -55,7 +57,44 @@ import (
 	"strings"
 )
 
+var version = "dev"
+
 func main() {
+	if len(os.Args) < 2 {
+		runServe(nil)
+		return
+	}
+	switch os.Args[1] {
+	case "serve":
+		runServe(os.Args[2:])
+	case "build":
+		runBuildCLI(os.Args[2:])
+	case "dev":
+		runDevCLI(os.Args[2:])
+	case "version", "-v", "--version":
+		fmt.Printf("spa %s\n", version)
+	case "help", "-h", "--help":
+		printUsage(os.Stdout)
+	default:
+		fmt.Fprintf(os.Stderr, "spa: unknown command %q\n\n", os.Args[1])
+		printUsage(os.Stderr)
+		os.Exit(2)
+	}
+}
+
+func printUsage(w *os.File) {
+	fmt.Fprintf(w, `spa — unified @hanzo/gui builder, HMR dev server, and production SPA server
+
+Usage:
+  spa                Serve production static SPA (default; reads PORT, ROOT, SPA_*)
+  spa serve [flags]  Serve production static SPA (--port, --root, --multi-app, --default-app)
+  spa build [flags]  Build @hanzo/gui / React / TS app natively with embedded esbuild
+  spa dev   [flags]  Watch, rebuild, broadcast SSE /__gui_hmr, and proxy /v1/*
+  spa version        Print binary version
+`)
+}
+
+func runServe(args []string) {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "3000"
@@ -68,6 +107,15 @@ func main() {
 	defaultApp := os.Getenv("DEFAULT_APP")
 	if defaultApp == "" {
 		defaultApp = "default"
+	}
+
+	if len(args) > 0 {
+		fs := flag.NewFlagSet("serve", flag.ExitOnError)
+		fs.StringVar(&port, "port", port, "Listen port")
+		fs.StringVar(&root, "root", root, "Static files directory")
+		fs.BoolVar(&multiApp, "multi-app", multiApp, "Hostname-prefix routing to <root>/<app>/")
+		fs.StringVar(&defaultApp, "default-app", defaultApp, "Fallback app in multi-app mode")
+		_ = fs.Parse(args)
 	}
 
 	if err := writeRuntimeConfig(root, multiApp); err != nil {
