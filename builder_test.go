@@ -547,3 +547,411 @@ func TestDevEsbuildWatchRebuildsAndBroadcasts(t *testing.T) {
 		t.Errorf("dev index.html missing HMR script or /assets/main.js:\n%s", idxRaw)
 	}
 }
+
+func TestBuildWebFirstExtensionsAndRNWebFallback(t *testing.T) {
+	root := t.TempDir()
+	nm := filepath.Join(root, "node_modules")
+
+	// Minimal react + react-dom + jsx runtimes.
+	writeTestFile(t, filepath.Join(nm, "react", "package.json"), `{"name":"react","version":"19.0.0","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js","./jsx-dev-runtime":"./jsx-dev-runtime.js"}}`)
+	writeTestFile(t, filepath.Join(nm, "react", "index.js"), `export const REACT_ROOT_SINGLETON = "REACT_ROOT_OK";`)
+	writeTestFile(t, filepath.Join(nm, "react", "jsx-runtime.js"), `export const jsx = (t, p) => ({ t, p }); export const jsxs = jsx; export const Fragment = Symbol("F");`)
+	writeTestFile(t, filepath.Join(nm, "react", "jsx-dev-runtime.js"), `export const jsxDEV = (t, p) => ({ t, p });`)
+	writeTestFile(t, filepath.Join(nm, "react-dom", "package.json"), `{"name":"react-dom","version":"19.0.0","exports":{".":"./index.js","./client":"./client.js"}}`)
+	writeTestFile(t, filepath.Join(nm, "react-dom", "index.js"), `export const REACT_DOM_SINGLETON = "REACT_DOM_ROOT_OK";`)
+	writeTestFile(t, filepath.Join(nm, "react-dom", "client.js"), `export const createRoot = () => ({ render() {} });`)
+
+	// NO @hanzogui/react-native-web-lite installed; ONLY react-native-web + native Flow react-native.
+	writeTestFile(t, filepath.Join(nm, "react-native", "package.json"), `{"name":"react-native","version":"0.88.0","main":"index.js"}`)
+	writeTestFile(t, filepath.Join(nm, "react-native", "index.js"), `import typeof * as BrokenFlow from './flow';`)
+
+	writeTestFile(t, filepath.Join(nm, "react-native-web", "package.json"), `{"name":"react-native-web","version":"0.21.4","module":"dist/index.js"}`)
+	writeTestFile(t, filepath.Join(nm, "react-native-web", "dist", "index.js"), `export const View = "RNW_FALLBACK_VIEW";`)
+	writeTestFile(t, filepath.Join(nm, "react-native-web", "dist", "exports", "StyleSheet", "index.js"), `export const StyleSheet = "RNW_FALLBACK_STYLESHEET";`)
+	writeTestFile(t, filepath.Join(nm, "react-native-web", "dist", "modules", "AssetRegistry", "index.js"), `export const getAssetByID = () => "RNW_ASSET_REGISTRY_OK";`)
+
+	// react-native-svg with BOTH native Flow .js and .web.js (NO @hanzogui/react-native-svg installed).
+	writeTestFile(t, filepath.Join(nm, "react-native-svg", "package.json"), `{"name":"react-native-svg","version":"15.15.5","module":"lib/module/index.js"}`)
+	writeTestFile(t, filepath.Join(nm, "react-native-svg", "lib", "module", "index.js"), `export { Svg } from "./ReactNativeSVG";`)
+	writeTestFile(t, filepath.Join(nm, "react-native-svg", "lib", "module", "ReactNativeSVG.js"), `import type { FlowOnly } from "./broken"; export const Svg = "NATIVE_SVG_MUST_NOT_LOAD";`)
+	writeTestFile(t, filepath.Join(nm, "react-native-svg", "lib", "module", "ReactNativeSVG.web.js"), `import { getAssetByID } from "@react-native/assets-registry/registry"; export const Svg = "WEB_SVG_OK:" + getAssetByID();`)
+
+	// Complete deduping: @hanzo/ui, @hanzogui/portal, @hanzogui/toast at root AND nested duplicate inside a transitive dep.
+	writeTestFile(t, filepath.Join(nm, "@hanzo", "ui", "package.json"), `{"name":"@hanzo/ui","version":"8.35.0","exports":{".":{"import":"./dist/index.js"}}}`)
+	writeTestFile(t, filepath.Join(nm, "@hanzo", "ui", "dist", "index.js"), `export const UI_SINGLETON = "ROOT_UI_SINGLETON";`)
+	writeTestFile(t, filepath.Join(nm, "@hanzogui", "portal", "package.json"), `{"name":"@hanzogui/portal","version":"8.3.5"}`)
+	writeTestFile(t, filepath.Join(nm, "@hanzogui", "portal", "dist", "esm", "index.js"), `export const PORTAL_SINGLETON = "ROOT_PORTAL_SINGLETON";`)
+	writeTestFile(t, filepath.Join(nm, "@hanzogui", "toast", "package.json"), `{"name":"@hanzogui/toast","version":"8.3.5"}`)
+	writeTestFile(t, filepath.Join(nm, "@hanzogui", "toast", "dist", "esm", "index.js"), `export const TOAST_SINGLETON = "ROOT_TOAST_SINGLETON";`)
+
+	writeTestFile(t, filepath.Join(nm, "nested-dep", "package.json"), `{"name":"nested-dep","version":"1.0.0","module":"./index.js"}`)
+	writeTestFile(t, filepath.Join(nm, "nested-dep", "node_modules", "react", "package.json"), `{"name":"react","version":"18.0.0","main":"./index.js"}`)
+	writeTestFile(t, filepath.Join(nm, "nested-dep", "node_modules", "react", "index.js"), `export const REACT_ROOT_SINGLETON = "DUPLICATE_REACT_LEAK";`)
+	writeTestFile(t, filepath.Join(nm, "nested-dep", "node_modules", "@hanzogui", "portal", "package.json"), `{"name":"@hanzogui/portal","version":"8.0.0"}`)
+	writeTestFile(t, filepath.Join(nm, "nested-dep", "node_modules", "@hanzogui", "portal", "dist", "esm", "index.js"), `export const PORTAL_SINGLETON = "DUPLICATE_PORTAL_LEAK";`)
+	writeTestFile(t, filepath.Join(nm, "nested-dep", "node_modules", "@hanzogui", "toast", "package.json"), `{"name":"@hanzogui/toast","version":"8.0.0"}`)
+	writeTestFile(t, filepath.Join(nm, "nested-dep", "node_modules", "@hanzogui", "toast", "dist", "esm", "index.js"), `export const TOAST_SINGLETON = "DUPLICATE_TOAST_LEAK";`)
+	writeTestFile(t, filepath.Join(nm, "nested-dep", "index.js"), `
+import { REACT_ROOT_SINGLETON } from "react";
+import { PORTAL_SINGLETON } from "@hanzogui/portal";
+import { TOAST_SINGLETON } from "@hanzogui/toast";
+export const NESTED_OUT = [REACT_ROOT_SINGLETON, PORTAL_SINGLETON, TOAST_SINGLETON].join("|");
+`)
+
+	// Local component with both .tsx and .web.tsx to verify web-first ResolveExtensions.
+	writeTestFile(t, filepath.Join(root, "src", "PlatformBox.tsx"), `export const PLATFORM_MARKER = "NATIVE_TSX_SHOULD_NOT_WIN";`)
+	writeTestFile(t, filepath.Join(root, "src", "PlatformBox.web.tsx"), `export const PLATFORM_MARKER = "WEB_TSX_WINS";`)
+
+	writeTestFile(t, filepath.Join(root, "src", "main.tsx"), `
+import { REACT_ROOT_SINGLETON } from "react";
+import { REACT_DOM_SINGLETON } from "react-dom";
+import { UI_SINGLETON } from "@hanzo/ui";
+import { View } from "react-native";
+import { StyleSheet } from "react-native/dist/exports/StyleSheet";
+import { Svg } from "react-native-svg";
+import { NESTED_OUT } from "nested-dep";
+import { PLATFORM_MARKER } from "./PlatformBox";
+
+console.log({
+  react: REACT_ROOT_SINGLETON,
+  reactDom: REACT_DOM_SINGLETON,
+  ui: UI_SINGLETON,
+  view: View,
+  sheet: StyleSheet,
+  svg: Svg,
+  nested: NESTED_OUT,
+  platform: PLATFORM_MARKER,
+  mode: import.meta.env.MODE,
+  prod: import.meta.env.PROD,
+  dev: import.meta.env.DEV,
+  nodeEnv: process.env.NODE_ENV,
+});
+`)
+
+	res, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist",
+		Compress: false,
+	})
+	if err != nil {
+		t.Fatalf("RunBuild failed: %v", err)
+	}
+
+	jsPath := filepath.Join(root, "dist", filepath.FromSlash(strings.TrimPrefix(res.Manifest.EntryJS, "/")))
+	jsRaw, err := os.ReadFile(jsPath)
+	if err != nil {
+		t.Fatalf("read js: %v", err)
+	}
+	js := string(jsRaw)
+
+	for _, want := range []string{
+		"WEB_TSX_WINS",
+		"RNW_FALLBACK_VIEW",
+		"RNW_FALLBACK_STYLESHEET",
+		"WEB_SVG_OK:",
+		"RNW_ASSET_REGISTRY_OK",
+		"REACT_ROOT_OK",
+		"REACT_DOM_ROOT_OK",
+		"ROOT_UI_SINGLETON",
+		"ROOT_PORTAL_SINGLETON",
+		"ROOT_TOAST_SINGLETON",
+		`"production"`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("built JS missing %q\n%s", want, js)
+		}
+	}
+	for _, forbidden := range []string{
+		"NATIVE_TSX_SHOULD_NOT_WIN",
+		"NATIVE_SVG_MUST_NOT_LOAD",
+		"DUPLICATE_REACT_LEAK",
+		"DUPLICATE_PORTAL_LEAK",
+		"DUPLICATE_TOAST_LEAK",
+		"import.meta.env",
+	} {
+		if strings.Contains(js, forbidden) {
+			t.Errorf("built JS unexpectedly contains %q", forbidden)
+		}
+	}
+}
+
+func TestBuildBasePathAdmin(t *testing.T) {
+	// Verify normalization edge cases first.
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"", "/"},
+		{"/", "/"},
+		{"/admin", "/admin/"},
+		{"/admin/", "/admin/"},
+		{"admin", "/admin/"},
+		{"/app/admin/", "/app/admin/"},
+	} {
+		if got := normalizeBasePath(tc.in); got != tc.want {
+			t.Errorf("normalizeBasePath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "src", "logo.svg"), `<svg xmlns="http://www.w3.org/2000/svg"></svg>`)
+	writeTestFile(t, filepath.Join(root, "src", "app.css"), `body { background: url("./logo.svg"); }`)
+	writeTestFile(t, filepath.Join(root, "src", "main.ts"), `import "./app.css"; console.log("ADMIN_APP", import.meta.env.BASE_URL, import.meta.env.MODE, import.meta.env.PROD, import.meta.env.DEV);`)
+
+	res, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist",
+		BasePath: "/admin",
+		Title:    "Admin Portal",
+		Compress: false,
+	})
+	if err != nil {
+		t.Fatalf("RunBuild with BasePath=/admin failed: %v", err)
+	}
+
+	if !strings.HasPrefix(res.Manifest.EntryJS, "/admin/assets/main-") {
+		t.Fatalf("EntryJS = %q, want prefix /admin/assets/main-", res.Manifest.EntryJS)
+	}
+	if len(res.Manifest.CSS) != 1 || !strings.HasPrefix(res.Manifest.CSS[0], "/admin/assets/main-") {
+		t.Fatalf("CSS = %v, want single /admin/assets/main-*.css", res.Manifest.CSS)
+	}
+
+	distDir := filepath.Join(root, "dist")
+	idxRaw, err := os.ReadFile(filepath.Join(distDir, "index.html"))
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	nfRaw, err := os.ReadFile(filepath.Join(distDir, "404.html"))
+	if err != nil {
+		t.Fatalf("read 404.html: %v", err)
+	}
+	if string(idxRaw) != string(nfRaw) {
+		t.Error("404.html must match index.html when --base-path is set")
+	}
+
+	idxHTML := string(idxRaw)
+	for _, want := range []string{
+		`href="` + res.Manifest.CSS[0] + `"`,
+		`import("` + res.Manifest.EntryJS + `")`,
+		`fetch("/admin/config.json"`,
+	} {
+		if !strings.Contains(idxHTML, want) {
+			t.Errorf("index.html missing %q\n%s", want, idxHTML)
+		}
+	}
+
+	// Verify CSS publicPath rewritten to /admin/assets/media/...
+	cssRel := strings.TrimPrefix(res.Manifest.CSS[0], "/admin/")
+	cssRaw, err := os.ReadFile(filepath.Join(distDir, filepath.FromSlash(cssRel)))
+	if err != nil {
+		t.Fatalf("read css: %v", err)
+	}
+	if !strings.Contains(string(cssRaw), "/admin/assets/media/logo-") {
+		t.Errorf("CSS asset URL did not use /admin/assets/ PublicPath: %s", cssRaw)
+	}
+
+	// Verify custom HTML template asset/config rewriting under --base-path /admin.
+	customHTML, err := renderHTMLDocument(
+		`<!doctype html><html><head><link rel="preload" href="/assets/font.woff2" /><script src="/assets/boot.js"></script></head><body><div id="root"></div></body></html>`,
+		htmlRenderParams{
+			Title:      "Admin",
+			BasePath:   "/admin",
+			JSEntry:    "/admin/assets/main-123.js",
+			CSSEntries: []string{"/admin/assets/main-123.css"},
+		},
+	)
+	if err != nil {
+		t.Fatalf("renderHTMLDocument: %v", err)
+	}
+	for _, want := range []string{
+		`href="/admin/assets/font.woff2"`,
+		`src="/admin/assets/boot.js"`,
+		`href="/admin/assets/main-123.css"`,
+		`fetch("/admin/config.json"`,
+		`import("/admin/assets/main-123.js")`,
+	} {
+		if !strings.Contains(customHTML, want) {
+			t.Errorf("custom HTML missing %q\n%s", want, customHTML)
+		}
+	}
+}
+
+func TestBuildAliasesAndAutoThemeShim(t *testing.T) {
+	root := t.TempDir()
+	nm := filepath.Join(root, "node_modules")
+
+	// Package "bar-pkg" for bare-specifier alias testing ("foo-pkg=bar-pkg").
+	writeTestFile(t, filepath.Join(nm, "bar-pkg", "package.json"), `{"name":"bar-pkg","version":"1.0.0","module":"./index.js"}`)
+	writeTestFile(t, filepath.Join(nm, "bar-pkg", "index.js"), `export const BAR_VALUE = "BARE_ALIAS_TARGET_OK";`)
+
+	// src/theme-shim.ts auto-aliased when @hanzogui/next-theme is NOT installed.
+	writeTestFile(t, filepath.Join(root, "src", "theme-shim.ts"), `export const useTheme = () => "AUTO_THEME_SHIM_OK";`)
+	writeTestFile(t, filepath.Join(root, "src", "custom-override.ts"), `export const OVERRIDE = "EXPLICIT_FILE_ALIAS_OK";`)
+	writeTestFile(t, filepath.Join(root, "src", "main.ts"), `
+import { useTheme } from "@hanzogui/next-theme";
+import { BAR_VALUE } from "foo-pkg";
+import { OVERRIDE } from "virtual/override";
+console.log(useTheme(), BAR_VALUE, OVERRIDE);
+`)
+
+	// Verify aliasFlag parsing as well.
+	var af aliasFlag
+	if err := af.Set("virtual/override=./src/custom-override.ts"); err != nil {
+		t.Fatalf("aliasFlag.Set file: %v", err)
+	}
+	if err := af.Set("foo-pkg=bar-pkg"); err != nil {
+		t.Fatalf("aliasFlag.Set pkg: %v", err)
+	}
+	if err := af.Set("missing-equals"); err == nil {
+		t.Fatal("aliasFlag.Set should reject input without '='")
+	}
+
+	res, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist",
+		Aliases:  map[string]string(af),
+		Compress: false,
+	})
+	if err != nil {
+		t.Fatalf("RunBuild with aliases failed: %v", err)
+	}
+
+	jsPath := filepath.Join(root, "dist", filepath.FromSlash(strings.TrimPrefix(res.Manifest.EntryJS, "/")))
+	jsRaw, err := os.ReadFile(jsPath)
+	if err != nil {
+		t.Fatalf("read js: %v", err)
+	}
+	js := string(jsRaw)
+	for _, want := range []string{
+		"AUTO_THEME_SHIM_OK",
+		"BARE_ALIAS_TARGET_OK",
+		"EXPLICIT_FILE_ALIAS_OK",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("built JS missing %q\n%s", want, js)
+		}
+	}
+
+	// Now install real @hanzogui/next-theme in node_modules: auto-shim must NOT override it
+	// unless explicitly aliased via -alias.
+	writeTestFile(t, filepath.Join(nm, "@hanzogui", "next-theme", "package.json"), `{"name":"@hanzogui/next-theme","version":"8.3.5","module":"./index.js"}`)
+	writeTestFile(t, filepath.Join(nm, "@hanzogui", "next-theme", "index.js"), `export const useTheme = () => "INSTALLED_NEXT_THEME_OK";`)
+
+	res2, err := RunBuild(BuildOptions{
+		Root:     root,
+		OutDir:   "dist2",
+		Aliases:  map[string]string(af),
+		Compress: false,
+	})
+	if err != nil {
+		t.Fatalf("RunBuild with installed @hanzogui/next-theme failed: %v", err)
+	}
+	js2Raw, err := os.ReadFile(filepath.Join(root, "dist2", filepath.FromSlash(strings.TrimPrefix(res2.Manifest.EntryJS, "/"))))
+	if err != nil {
+		t.Fatalf("read js2: %v", err)
+	}
+	if !strings.Contains(string(js2Raw), "INSTALLED_NEXT_THEME_OK") {
+		t.Errorf("expected installed @hanzogui/next-theme to win when present, got: %s", js2Raw)
+	}
+}
+
+func TestDevProxyParsingAndRouting(t *testing.T) {
+	// 1) Unit test parseProxyRule and proxyFlag.
+	var pf proxyFlag
+	if err := pf.Set("/keep=https://api.example.com"); err != nil {
+		t.Fatalf("parse keep proxy: %v", err)
+	}
+	if err := pf.Set("/engine/=>https://studio.hanzo.ai"); err != nil {
+		t.Fatalf("parse strip proxy: %v", err)
+	}
+	if len(pf) != 2 {
+		t.Fatalf("len(pf) = %d, want 2", len(pf))
+	}
+	if pf[0].Prefix != "/keep" || pf[0].StripPrefix || pf[0].Target.String() != "https://api.example.com" {
+		t.Errorf("unexpected pf[0]: %+v", pf[0])
+	}
+	if pf[1].Prefix != "/engine" || !pf[1].StripPrefix || pf[1].Target.String() != "https://studio.hanzo.ai" {
+		t.Errorf("unexpected pf[1]: %+v", pf[1])
+	}
+
+	for _, bad := range []string{
+		"no-equals",
+		"engine=https://studio.hanzo.ai",
+		"/=https://studio.hanzo.ai",
+		"/engine=not-a-url",
+	} {
+		if _, err := parseProxyRule(bad); err == nil {
+			t.Errorf("parseProxyRule(%q) expected error, got nil", bad)
+		}
+	}
+
+	// 2) Live HTTP routing test for keep-prefix (=), strip-prefix (=>), and default /v1 (-api).
+	var gotAPIPath, gotEnginePath, gotKeepPath string
+	apiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAPIPath = r.URL.Path
+		_, _ = w.Write([]byte("API_OK"))
+	}))
+	defer apiUpstream.Close()
+
+	engineUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEnginePath = r.URL.Path
+		_, _ = w.Write([]byte("ENGINE_OK:" + r.URL.Path))
+	}))
+	defer engineUpstream.Close()
+
+	keepUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKeepPath = r.URL.Path
+		_, _ = w.Write([]byte("KEEP_OK:" + r.URL.Path))
+	}))
+	defer keepUpstream.Close()
+
+	var rules proxyFlag
+	if err := rules.Set("/engine=>" + engineUpstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := rules.Set("/keep=" + keepUpstream.URL); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := t.TempDir()
+	writeTestFile(t, filepath.Join(outDir, "index.html"), `<!doctype html><html><body>OK</body></html>`)
+
+	handler, err := newDevHandler(outDir, newHMRHub(), apiUpstream.URL, []ProxyRule(rules)...)
+	if err != nil {
+		t.Fatalf("newDevHandler: %v", err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// Strip-prefix proxy: /engine/jobs/123 -> /jobs/123
+	resp, err := http.Get(srv.URL + "/engine/jobs/123")
+	if err != nil {
+		t.Fatalf("GET /engine/jobs/123: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || gotEnginePath != "/jobs/123" || string(body) != "ENGINE_OK:/jobs/123" {
+		t.Errorf("/engine/jobs/123: status=%d gotPath=%q body=%q", resp.StatusCode, gotEnginePath, body)
+	}
+
+	// Keep-prefix proxy: /keep/items -> /keep/items
+	resp, err = http.Get(srv.URL + "/keep/items")
+	if err != nil {
+		t.Fatalf("GET /keep/items: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || gotKeepPath != "/keep/items" || string(body) != "KEEP_OK:/keep/items" {
+		t.Errorf("/keep/items: status=%d gotPath=%q body=%q", resp.StatusCode, gotKeepPath, body)
+	}
+
+	// Default -api /v1 proxy still works alongside custom -proxy rules.
+	resp, err = http.Get(srv.URL + "/v1/models")
+	if err != nil {
+		t.Fatalf("GET /v1/models: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || gotAPIPath != "/v1/models" || string(body) != "API_OK" {
+		t.Errorf("/v1/models: status=%d gotPath=%q body=%q", resp.StatusCode, gotAPIPath, body)
+	}
+}
