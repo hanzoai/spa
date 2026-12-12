@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -27,19 +28,25 @@ import (
 
 // BuildOptions configures a native Go @hanzo/gui + esbuild production or dev build.
 type BuildOptions struct {
-	Root      string
-	Entry     string
-	OutDir    string
-	BasePath  string
-	Title     string
-	PublicDir string
-	HTMLFile  string
-	Aliases   map[string]string
-	SourceMap string
-	CacheDir  string
-	NoCache   bool
-	Compress  bool
-	Dev       bool
+	Root          string
+	Entry         string
+	OutDir        string
+	BasePath      string
+	Title         string
+	PublicDir     string
+	HTMLFile      string
+	Aliases       map[string]string
+	SourceMap     string
+	CacheDir      string
+	CacheRemote   string
+	CacheTokenEnv string
+	Offline       bool
+	NoCache       bool
+	Routes        string
+	SSG           bool
+	CanonicalBase string
+	Compress      bool
+	Dev           bool
 }
 
 type aliasFlag map[string]string
@@ -114,13 +121,19 @@ type BuildManifest struct {
 // BuildResult summarizes a completed build. Wall-clock timing is exposed on
 // BuildResult for CLI reporting without polluting deterministic build-manifest.json.
 type BuildResult struct {
-	OutDir     string
-	Manifest   BuildManifest
-	DurationMs int64
-	CacheHit   bool
+	OutDir           string
+	Manifest         BuildManifest
+	BundleManifest   BundleManifest
+	DurationMs       int64
+	CacheHit         bool
+	CacheSource      string
+	CacheMissReasons []string
 }
 
 type esbuildMetafile struct {
+	Inputs map[string]struct {
+		Bytes int64 `json:"bytes"`
+	} `json:"inputs"`
 	Outputs map[string]struct {
 		Bytes      int64  `json:"bytes"`
 		EntryPoint string `json:"entryPoint"`
@@ -145,7 +158,13 @@ func runBuildCLI(args []string) {
 	fs.StringVar(&opts.SourceMap, "sourcemap", "none", "Source map mode: none, linked, external, inline")
 	fs.BoolVar(&useCache, "cache", true, "Enable content-addressed build cache")
 	fs.BoolVar(&noCache, "no-cache", false, "Disable content-addressed build cache (force cold build)")
-	fs.StringVar(&opts.CacheDir, "cache-dir", "", "Build cache directory (defaults to <root>/.spa-cache)")
+	fs.StringVar(&opts.CacheDir, "cache-dir", "", "Build cache directory (defaults to HANZO_SPA_CACHE_DIR, XDG_CACHE_HOME/hanzo/spa, or <root>/.spa-cache)")
+	fs.BoolVar(&opts.Offline, "offline", false, "Strictly local-only mode (refuse all remote cache network fetches/uploads)")
+	fs.StringVar(&opts.CacheRemote, "cache-remote", "", "Optional remote CAS base URL (GET/PUT <url>/v1/cas/<sha256>.tar.gz)")
+	fs.StringVar(&opts.CacheTokenEnv, "cache-token-env", defaultCacheTokenEnv, "Environment variable name holding Bearer token for remote CAS")
+	fs.StringVar(&opts.Routes, "routes", "", "SSG routes: comma-separated paths (/app/home,/app/packets) or path to JSON file")
+	fs.BoolVar(&opts.SSG, "ssg", false, "Enable native static site generation (auto-loads routes.json if -routes is unset)")
+	fs.StringVar(&opts.CanonicalBase, "canonical-base", "", "Optional canonical origin prefix for SSG routes (e.g. https://markets.hanzo.ai)")
 	fs.BoolVar(&opts.Compress, "compress", true, "Precompress static assets with gzip (.gz) and brotli (.br)")
 	_ = fs.Parse(args)
 	if len(aliases) > 0 {
@@ -161,8 +180,17 @@ func runBuildCLI(args []string) {
 }
 
 func formatBuildSummary(res *BuildResult) string {
+	var prefix string
+	if !res.CacheHit && len(res.CacheMissReasons) > 0 {
+		prefix = "cache miss: " + strings.Join(res.CacheMissReasons, ", ") + "\n"
+	}
 	if res.CacheHit {
-		return fmt.Sprintf("spa build cache hit in %dms (hash=%s) -> %s (total=%dB, initial_br=%dB)",
+		source := ""
+		if res.CacheSource == "remote" {
+			source = " [remote]"
+		}
+		return fmt.Sprintf("spa build cache hit%s in %dms (hash=%s) -> %s (total=%dB, initial_br=%dB)",
+			source,
 			res.DurationMs,
 			shortHash(res.Manifest.InputHash),
 			res.OutDir,
@@ -170,7 +198,8 @@ func formatBuildSummary(res *BuildResult) string {
 			res.Manifest.InitialTransferBrotliBytes,
 		)
 	}
-	return fmt.Sprintf("spa build complete in %dms -> %s (entry=%s, css=%d, assets=%d, total=%dB, initial_br=%dB, precompressed=%d, hash=%s)",
+	return fmt.Sprintf("%sspa build complete in %dms -> %s (entry=%s, css=%d, assets=%d, total=%dB, initial_br=%dB, precompressed=%d, hash=%s, digest=%s)",
+		prefix,
 		res.DurationMs,
 		res.OutDir,
 		res.Manifest.EntryJS,
@@ -180,12 +209,14 @@ func formatBuildSummary(res *BuildResult) string {
 		res.Manifest.InitialTransferBrotliBytes,
 		res.Manifest.Precompressed,
 		shortHash(res.Manifest.InputHash),
+		shortHash(res.BundleManifest.BundleDigest),
 	)
 }
 
 // RunBuild executes a full production build using native Go esbuild + @hanzo/gui
-// single-instance resolution, native MDX compilation, content-addressed caching,
-// HTML shell generation, runtime config, deterministic manifest, and optional
+// single-instance resolution, native MDX compilation, incremental dependency-
+// graph invalidation, optional shared remote CAS, native multi-route SSG,
+// deterministic build-manifest.json + signed bundle-manifest.json, and optional
 // gzip+brotli precompression.
 func RunBuild(opts BuildOptions) (*BuildResult, error) {
 	started := time.Now()
@@ -198,21 +229,65 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		return nil, fmt.Errorf("refusing to clean unsafe outdir %q (overlaps project root %q)", cfg.outDir, cfg.absRoot)
 	}
 
-	inputHash, err := computeBuildInputHash(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("compute input hash: %w", err)
-	}
+	remoteCAS := newRemoteCAS(cfg.cacheRemote, cfg.cacheTokenEnv, cfg.offline)
+	var missReasons []string
 
+	// Fast path: check persisted dependency graph (.spa-cache/graph.json) FIRST.
+	// If zero tracked inputs changed (even when unrelated files like README.md,
+	// tests/, or docs/ changed), hit cache immediately without invoking esbuild.
 	if !opts.NoCache {
-		if cachedManifest, hit, err := tryRestoreCache(cfg.cacheDir, inputHash, cfg.outDir); err != nil {
-			log.Printf("spa build: cache restore failed (%v); falling back to full build", err)
-		} else if hit {
-			return &BuildResult{
-				OutDir:     cfg.outDir,
-				Manifest:   *cachedManifest,
-				DurationMs: time.Since(started).Milliseconds(),
-				CacheHit:   true,
-			}, nil
+		if prevGraph, loadErr := loadBuildGraph(cfg.cacheDir); loadErr == nil && prevGraph != nil {
+			matched, reasons := checkDependencyGraph(cfg, prevGraph)
+			if matched {
+				if cachedManifest, cachedBundle, hit, restoreErr := tryRestoreCache(cfg.cacheDir, prevGraph.InputHash, cfg.outDir); restoreErr != nil {
+					log.Printf("spa build: cache restore failed (%v); falling back to full build", restoreErr)
+				} else if hit {
+					var bm BundleManifest
+					if cachedBundle != nil {
+						bm = *cachedBundle
+					}
+					return &BuildResult{
+						OutDir:         cfg.outDir,
+						Manifest:       *cachedManifest,
+						BundleManifest: bm,
+						DurationMs:     time.Since(started).Milliseconds(),
+						CacheHit:       true,
+						CacheSource:    "local",
+					}, nil
+				}
+				if remoteCAS != nil && !cfg.offline {
+					cachedManifest, archiveSHA, rErr := remoteCAS.Get(context.Background(), prevGraph.InputHash, prevGraph.ArchiveSHA256, cfg.outDir)
+					if errors.Is(rErr, ErrCASIntegrityMismatch) || errors.Is(rErr, ErrCASSecretFile) {
+						return nil, rErr
+					}
+					if rErr == nil {
+						if err := saveBuildCache(cfg.cacheDir, prevGraph.InputHash, cfg.outDir); err != nil {
+							log.Printf("spa build: save local cache after remote hit failed: %v", err)
+						}
+						if archiveSHA != "" && prevGraph.ArchiveSHA256 == "" {
+							prevGraph.ArchiveSHA256 = archiveSHA
+							_ = saveBuildGraph(cfg.cacheDir, prevGraph)
+						}
+						var bm BundleManifest
+						if parsedBM, err := readBundleManifest(cfg.outDir); err == nil {
+							bm = *parsedBM
+						}
+						return &BuildResult{
+							OutDir:         cfg.outDir,
+							Manifest:       *cachedManifest,
+							BundleManifest: bm,
+							DurationMs:     time.Since(started).Milliseconds(),
+							CacheHit:       true,
+							CacheSource:    "remote",
+						}, nil
+					}
+					if !errors.Is(rErr, ErrCASMiss) {
+						log.Printf("spa build: remote cache fetch failed (%v); falling back to local build", rErr)
+					}
+				}
+			} else {
+				missReasons = reasons
+			}
 		}
 	}
 
@@ -234,6 +309,67 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		return nil, formatEsbuildErrors(result.Errors)
 	}
 
+	metaInputs, err := extractMetafileInputPaths(result.Metafile, cfg.absRoot)
+	if err != nil {
+		return nil, err
+	}
+	graph, err := buildDependencyGraph(cfg, metaInputs, workerTracker.inputs())
+	if err != nil {
+		return nil, fmt.Errorf("build dependency graph: %w", err)
+	}
+	inputHash := graph.InputHash
+
+	// Secondary cache lookup after exact graph extraction: handles cold caches
+	// (e.g. fresh CI runner pulling from -cache-remote) and git branch reverts.
+	if !opts.NoCache {
+		if cachedManifest, cachedBundle, hit, restoreErr := tryRestoreCache(cfg.cacheDir, inputHash, cfg.outDir); restoreErr == nil && hit {
+			_ = saveBuildGraph(cfg.cacheDir, graph)
+			var bm BundleManifest
+			if cachedBundle != nil {
+				bm = *cachedBundle
+			}
+			return &BuildResult{
+				OutDir:         cfg.outDir,
+				Manifest:       *cachedManifest,
+				BundleManifest: bm,
+				DurationMs:     time.Since(started).Milliseconds(),
+				CacheHit:       true,
+				CacheSource:    "local",
+			}, nil
+		}
+		if remoteCAS != nil && !cfg.offline {
+			cachedManifest, archiveSHA, rErr := remoteCAS.Get(context.Background(), inputHash, "", cfg.outDir)
+			if errors.Is(rErr, ErrCASIntegrityMismatch) || errors.Is(rErr, ErrCASSecretFile) {
+				_ = os.RemoveAll(cfg.outDir)
+				return nil, rErr
+			}
+			if rErr == nil {
+				graph.ArchiveSHA256 = archiveSHA
+				if err := saveBuildCache(cfg.cacheDir, inputHash, cfg.outDir); err != nil {
+					log.Printf("spa build: save local cache after remote hit failed: %v", err)
+				}
+				if err := saveBuildGraph(cfg.cacheDir, graph); err != nil {
+					log.Printf("spa build: save graph failed: %v", err)
+				}
+				var bm BundleManifest
+				if parsedBM, err := readBundleManifest(cfg.outDir); err == nil {
+					bm = *parsedBM
+				}
+				return &BuildResult{
+					OutDir:         cfg.outDir,
+					Manifest:       *cachedManifest,
+					BundleManifest: bm,
+					DurationMs:     time.Since(started).Milliseconds(),
+					CacheHit:       true,
+					CacheSource:    "remote",
+				}, nil
+			}
+			if !errors.Is(rErr, ErrCASMiss) {
+				log.Printf("spa build: remote cache fetch failed (%v); continuing local build", rErr)
+			}
+		}
+	}
+
 	jsEntry, cssEntries, assets, totalBytes, err := parseBuildMetafile(result.Metafile, cfg.absRoot, cfg.outDir, cfg.entryPath, cfg.basePath)
 	if err != nil {
 		return nil, err
@@ -251,17 +387,23 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		return nil, fmt.Errorf("write config.json: %w", err)
 	}
 
-	htmlDoc, err := renderHTMLDocument(cfg.htmlTemplate, htmlRenderParams{
+	baseHTMLParams := htmlRenderParams{
 		Title:      cfg.title,
 		BasePath:   cfg.basePath,
 		JSEntry:    jsEntry,
 		CSSEntries: cssEntries,
 		DevHMR:     false,
-	})
+	}
+	htmlDoc, err := renderHTMLDocument(cfg.htmlTemplate, baseHTMLParams)
 	if err != nil {
 		return nil, err
 	}
 	if err := writeSPAShells(cfg.outDir, htmlDoc); err != nil {
+		return nil, err
+	}
+
+	emittedRoutes, err := writeSSGRoutes(cfg, baseHTMLParams)
+	if err != nil {
 		return nil, err
 	}
 
@@ -288,17 +430,38 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		return nil, fmt.Errorf("write build-manifest.json: %w", err)
 	}
 
+	bundleManifest, err := buildBundleManifest(cfg.outDir, inputHash, cfg.basePath, emittedRoutes)
+	if err != nil {
+		return nil, fmt.Errorf("build bundle-manifest.json: %w", err)
+	}
+	if err := writeBundleManifest(cfg.outDir, bundleManifest); err != nil {
+		return nil, fmt.Errorf("write bundle-manifest.json: %w", err)
+	}
+
 	if !opts.NoCache {
 		if err := saveBuildCache(cfg.cacheDir, inputHash, cfg.outDir); err != nil {
 			log.Printf("spa build: save cache failed: %v", err)
 		}
+		if remoteCAS != nil && !cfg.offline {
+			archiveSHA, _, putErr := remoteCAS.Put(context.Background(), inputHash, cfg.outDir)
+			if putErr != nil {
+				log.Printf("spa build: remote cache upload failed: %v", putErr)
+			} else {
+				graph.ArchiveSHA256 = archiveSHA
+			}
+		}
+		if err := saveBuildGraph(cfg.cacheDir, graph); err != nil {
+			log.Printf("spa build: save graph failed: %v", err)
+		}
 	}
 
 	return &BuildResult{
-		OutDir:     cfg.outDir,
-		Manifest:   manifest,
-		DurationMs: time.Since(started).Milliseconds(),
-		CacheHit:   false,
+		OutDir:           cfg.outDir,
+		Manifest:         manifest,
+		BundleManifest:   bundleManifest,
+		DurationMs:       time.Since(started).Milliseconds(),
+		CacheHit:         false,
+		CacheMissReasons: missReasons,
 	}, nil
 }
 
@@ -432,19 +595,26 @@ func measureAssetSizes(diskPath string) (rawBytes, brBytes, gzBytes int64, err e
 }
 
 type resolvedBuildConfig struct {
-	absRoot       string
-	entryPath     string
-	outDir        string
-	cacheDir      string
-	basePath      string
-	publicDir     string
-	title         string
-	htmlTemplate  string
-	aliases       map[string]string
-	sourceMap     api.SourceMap
-	sourceMapMode string
-	compress      bool
-	dev           bool
+	absRoot        string
+	entryPath      string
+	outDir         string
+	cacheDir       string
+	cacheRemote    string
+	cacheTokenEnv  string
+	offline        bool
+	basePath       string
+	publicDir      string
+	title          string
+	htmlTemplate   string
+	htmlFilePath   string
+	routes         []RouteSpec
+	routesFilePath string
+	canonicalBase  string
+	aliases        map[string]string
+	sourceMap      api.SourceMap
+	sourceMapMode  string
+	compress       bool
+	dev            bool
 }
 
 func parseSourceMap(mode string, isDev bool) (api.SourceMap, string, error) {
@@ -485,6 +655,7 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 	}
 
 	var htmlTemplate string
+	var htmlFilePath string
 	if opts.HTMLFile != "" {
 		p := opts.HTMLFile
 		if !filepath.IsAbs(p) {
@@ -495,11 +666,22 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 			return resolvedBuildConfig{}, fmt.Errorf("read html template %s: %w", p, err)
 		}
 		htmlTemplate = string(raw)
+		htmlFilePath = filepath.Clean(p)
 	} else {
 		candidate := filepath.Join(absRoot, "index.html")
 		if raw, err := os.ReadFile(candidate); err == nil {
 			htmlTemplate = string(raw)
+			htmlFilePath = candidate
 		}
+	}
+
+	routes, routesFilePath, fileCanonicalBase, err := parseRoutesFlag(absRoot, opts.Routes, opts.SSG)
+	if err != nil {
+		return resolvedBuildConfig{}, err
+	}
+	canonicalBase := strings.TrimSpace(opts.CanonicalBase)
+	if canonicalBase == "" {
+		canonicalBase = fileCanonicalBase
 	}
 
 	entryPath, err := detectEntry(absRoot, opts.Entry, htmlTemplate)
@@ -516,13 +698,7 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 	}
 	outDir = filepath.Clean(outDir)
 
-	cacheDir := opts.CacheDir
-	if cacheDir == "" {
-		cacheDir = filepath.Join(absRoot, ".spa-cache")
-	} else if !filepath.IsAbs(cacheDir) {
-		cacheDir = filepath.Join(absRoot, cacheDir)
-	}
-	cacheDir = filepath.Clean(cacheDir)
+	cacheDir := resolveCacheDir(absRoot, opts.CacheDir)
 
 	publicDir := opts.PublicDir
 	if publicDir == "" {
@@ -542,20 +718,32 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 		}
 	}
 
+	cacheTokenEnv := strings.TrimSpace(opts.CacheTokenEnv)
+	if cacheTokenEnv == "" {
+		cacheTokenEnv = defaultCacheTokenEnv
+	}
+
 	return resolvedBuildConfig{
-		absRoot:       absRoot,
-		entryPath:     entryPath,
-		outDir:        outDir,
-		cacheDir:      cacheDir,
-		basePath:      normalizeBasePath(opts.BasePath),
-		publicDir:     publicDir,
-		title:         detectTitle(absRoot, opts.Title),
-		htmlTemplate:  htmlTemplate,
-		aliases:       aliases,
-		sourceMap:     sm,
-		sourceMapMode: smMode,
-		compress:      opts.Compress,
-		dev:           opts.Dev,
+		absRoot:        absRoot,
+		entryPath:      entryPath,
+		outDir:         outDir,
+		cacheDir:       cacheDir,
+		cacheRemote:    strings.TrimSpace(opts.CacheRemote),
+		cacheTokenEnv:  cacheTokenEnv,
+		offline:        opts.Offline,
+		basePath:       normalizeBasePath(opts.BasePath),
+		publicDir:      publicDir,
+		title:          detectTitle(absRoot, opts.Title),
+		htmlTemplate:   htmlTemplate,
+		htmlFilePath:   htmlFilePath,
+		routes:         routes,
+		routesFilePath: routesFilePath,
+		canonicalBase:  canonicalBase,
+		aliases:        aliases,
+		sourceMap:      sm,
+		sourceMapMode:  smMode,
+		compress:       opts.Compress,
+		dev:            opts.Dev,
 	}, nil
 }
 
@@ -625,12 +813,16 @@ type emittedWorkerAsset struct {
 }
 
 type workerAssetTracker struct {
-	mu    sync.Mutex
-	items map[string]int64
+	mu       sync.Mutex
+	items    map[string]int64
+	inputSet map[string]bool
 }
 
 func newWorkerAssetTracker() *workerAssetTracker {
-	return &workerAssetTracker{items: make(map[string]int64)}
+	return &workerAssetTracker{
+		items:    make(map[string]int64),
+		inputSet: make(map[string]bool),
+	}
 }
 
 func (t *workerAssetTracker) record(pubURL string, size int64) {
@@ -640,6 +832,31 @@ func (t *workerAssetTracker) record(pubURL string, size int64) {
 	t.mu.Lock()
 	t.items[pubURL] = size
 	t.mu.Unlock()
+}
+
+func (t *workerAssetTracker) recordInputs(paths []string) {
+	if t == nil || len(paths) == 0 {
+		return
+	}
+	t.mu.Lock()
+	for _, p := range paths {
+		t.inputSet[p] = true
+	}
+	t.mu.Unlock()
+}
+
+func (t *workerAssetTracker) inputs() []string {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, 0, len(t.inputSet))
+	for p := range t.inputSet {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (t *workerAssetTracker) list() []emittedWorkerAsset {
@@ -711,6 +928,7 @@ func workerPlugin(cfg resolvedBuildConfig, tracker *workerAssetTracker) api.Plug
 					MinifyIdentifiers: !cfg.dev,
 					MinifySyntax:      !cfg.dev,
 					Sourcemap:         workerSM,
+					Metafile:          true,
 					Write:             false,
 					AbsWorkingDir:     cfg.absRoot,
 					ResolveExtensions: []string{".web.tsx", ".web.ts", ".web.jsx", ".web.js", ".tsx", ".ts", ".jsx", ".js", ".mdx", ".json"},
@@ -747,6 +965,9 @@ func workerPlugin(cfg resolvedBuildConfig, tracker *workerAssetTracker) api.Plug
 
 				pubURL := normalizeBasePath(cfg.basePath) + "assets/workers/" + fileName
 				tracker.record(pubURL, int64(len(workerBytes)))
+				if wInputs, err := extractMetafileInputPaths(wRes.Metafile, cfg.absRoot); err == nil {
+					tracker.recordInputs(wInputs)
+				}
 
 				urlJSON, _ := json.Marshal(pubURL)
 				var wrapper string
@@ -1475,16 +1696,22 @@ func parseBuildMetafile(metaJSON, absRoot, outDir, entryPath, basePath string) (
 }
 
 type htmlRenderParams struct {
-	Title      string
-	BasePath   string
-	JSEntry    string
-	CSSEntries []string
-	DevHMR     bool
+	Title         string
+	OverrideTitle bool
+	Description   string
+	Canonical     string
+	BasePath      string
+	JSEntry       string
+	CSSEntries    []string
+	DevHMR        bool
 }
 
 var (
-	devSrcScriptRE  = regexp.MustCompile(`(?i)<script\b[^>]*\bsrc=["']/?src/[^"']+["'][^>]*>\s*</script>\s*`)
-	htmlAssetAttrRE = regexp.MustCompile(`(?i)\b(src|href)=(["'])/(assets/|config\.json)`)
+	devSrcScriptRE      = regexp.MustCompile(`(?i)<script\b[^>]*\bsrc=["']/?src/[^"']+["'][^>]*>\s*</script>\s*`)
+	htmlAssetAttrRE     = regexp.MustCompile(`(?i)\b(src|href)=(["'])/(assets/|config\.json)`)
+	htmlTitleTagRE      = regexp.MustCompile(`(?is)<title\b[^>]*>.*?</title>`)
+	htmlMetaDescTagRE   = regexp.MustCompile(`(?i)<meta\b[^>]*\bname=["']description["'][^>]*>`)
+	htmlCanonicalLinkRE = regexp.MustCompile(`(?i)<link\b[^>]*\brel=["']canonical["'][^>]*>`)
 )
 
 func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, error) {
@@ -1523,16 +1750,45 @@ func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, erro
 
 	if customTemplate != "" {
 		doc := customTemplate
-		doc = strings.ReplaceAll(doc, "{{TITLE}}", html.EscapeString(p.Title))
+		escapedTitle := html.EscapeString(p.Title)
+		doc = strings.ReplaceAll(doc, "{{TITLE}}", escapedTitle)
+		doc = strings.ReplaceAll(doc, "{{DESCRIPTION}}", html.EscapeString(p.Description))
+		doc = strings.ReplaceAll(doc, "{{CANONICAL}}", html.EscapeString(p.Canonical))
 		doc = devSrcScriptRE.ReplaceAllString(doc, "")
 		if basePath != "/" {
 			doc = htmlAssetAttrRE.ReplaceAllString(doc, "${1}=${2}"+basePath+"${3}")
 		}
-		if headLinksBuf.Len() > 0 {
-			if idx := indexCaseInsensitive(doc, "</head>"); idx >= 0 {
-				doc = doc[:idx] + headLinksBuf.String() + doc[idx:]
+		var seoHead strings.Builder
+		if p.OverrideTitle {
+			titleTag := "<title>" + escapedTitle + "</title>"
+			if htmlTitleTagRE.MatchString(doc) {
+				doc = htmlTitleTagRE.ReplaceAllString(doc, titleTag)
 			} else {
-				doc = headLinksBuf.String() + doc
+				fmt.Fprintf(&seoHead, "    %s\n", titleTag)
+			}
+		}
+		if p.Description != "" {
+			descTag := fmt.Sprintf(`<meta name="description" content="%s" />`, html.EscapeString(p.Description))
+			if htmlMetaDescTagRE.MatchString(doc) {
+				doc = htmlMetaDescTagRE.ReplaceAllString(doc, descTag)
+			} else {
+				fmt.Fprintf(&seoHead, "    %s\n", descTag)
+			}
+		}
+		if p.Canonical != "" {
+			canonTag := fmt.Sprintf(`<link rel="canonical" href="%s" />`, html.EscapeString(p.Canonical))
+			if htmlCanonicalLinkRE.MatchString(doc) {
+				doc = htmlCanonicalLinkRE.ReplaceAllString(doc, canonTag)
+			} else {
+				fmt.Fprintf(&seoHead, "    %s\n", canonTag)
+			}
+		}
+		injectedHead := seoHead.String() + headLinksBuf.String()
+		if injectedHead != "" {
+			if idx := indexCaseInsensitive(doc, "</head>"); idx >= 0 {
+				doc = doc[:idx] + injectedHead + doc[idx:]
+			} else {
+				doc = injectedHead + doc
 			}
 		}
 		if idx := indexCaseInsensitive(doc, "</body>"); idx >= 0 {
@@ -1543,6 +1799,14 @@ func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, erro
 		return doc, nil
 	}
 
+	var seoMetaBuf strings.Builder
+	if p.Description != "" {
+		fmt.Fprintf(&seoMetaBuf, "    <meta name=\"description\" content=\"%s\" />\n", html.EscapeString(p.Description))
+	}
+	if p.Canonical != "" {
+		fmt.Fprintf(&seoMetaBuf, "    <link rel=\"canonical\" href=\"%s\" />\n", html.EscapeString(p.Canonical))
+	}
+
 	return fmt.Sprintf(`<!doctype html>
 <html lang="en">
   <head>
@@ -1550,14 +1814,14 @@ func renderHTMLDocument(customTemplate string, p htmlRenderParams) (string, erro
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="dark light" />
     <title>%s</title>
-    <style>html,body,#root{height:100%%;margin:0}html,body{background:#000000;overscroll-behavior:none}::selection{background:#8b5cf647}[role=menu]{pointer-events:auto}</style>
+%s    <style>html,body,#root{height:100%%;margin:0}html,body{background:#000000;overscroll-behavior:none}::selection{background:#8b5cf647}[role=menu]{pointer-events:auto}</style>
 %s  </head>
   <body>
     <div id="root"></div>
 %s
   </body>
 </html>
-`, html.EscapeString(p.Title), headLinksBuf.String(), bootScript), nil
+`, html.EscapeString(p.Title), seoMetaBuf.String(), headLinksBuf.String(), bootScript), nil
 }
 
 func indexCaseInsensitive(s, sub string) int {
@@ -1604,7 +1868,7 @@ func writeBuildConfig(outDir string) error {
 
 func copyStaticAssets(cfg resolvedBuildConfig) error {
 	if cfg.publicDir != "" {
-		if err := copyDir(cfg.publicDir, cfg.outDir); err != nil {
+		if err := copyDirNoSecrets(cfg.publicDir, cfg.outDir); err != nil {
 			return fmt.Errorf("copy public dir %s: %w", cfg.publicDir, err)
 		}
 	}
@@ -1612,7 +1876,7 @@ func copyStaticAssets(cfg resolvedBuildConfig) error {
 	if appDir, _, ok := resolveNodePackage([]string{cfg.absRoot}, "@hanzo/app"); ok {
 		assetsDir := filepath.Join(appDir, "assets")
 		if fi, err := os.Stat(assetsDir); err == nil && fi.IsDir() {
-			if err := copyDir(assetsDir, cfg.outDir); err != nil {
+			if err := copyDirNoSecrets(assetsDir, cfg.outDir); err != nil {
 				return fmt.Errorf("copy @hanzo/app assets: %w", err)
 			}
 		}
