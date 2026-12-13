@@ -46,8 +46,10 @@ type BuildOptions struct {
 	SSG           bool
 	CanonicalBase string
 	Compress      bool
-	NoConsolidate bool
-	Dev           bool
+	NoConsolidate   bool
+	MaxEntryBrBytes int64
+	MaxInitBrBytes  int64
+	Dev             bool
 }
 
 type aliasFlag map[string]string
@@ -168,6 +170,8 @@ func runBuildCLI(args []string) {
 	fs.StringVar(&opts.CanonicalBase, "canonical-base", "", "Optional canonical origin prefix for SSG routes (e.g. https://markets.hanzo.ai)")
 	fs.BoolVar(&opts.Compress, "compress", true, "Precompress static assets with gzip (.gz) and brotli (.br)")
 	fs.BoolVar(&opts.NoConsolidate, "no-consolidate", false, "Disable static entry chunk consolidation (keep raw esbuild chunk fan-out)")
+	fs.Int64Var(&opts.MaxEntryBrBytes, "max-entry-br", 0, "Fail build if consolidated entry JS Brotli bytes exceed this limit (0 = disabled, e.g. 512000 for 500 KiB)")
+	fs.Int64Var(&opts.MaxInitBrBytes, "max-initial-br", 0, "Fail build if initial transfer Brotli bytes (HTML+JS+CSS) exceed this limit (0 = disabled)")
 	_ = fs.Parse(args)
 	if len(aliases) > 0 {
 		opts.Aliases = map[string]string(aliases)
@@ -247,6 +251,9 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 					var bm BundleManifest
 					if cachedBundle != nil {
 						bm = *cachedBundle
+					}
+					if err := checkBuildBudgets(opts, *cachedManifest); err != nil {
+						return nil, err
 					}
 					return &BuildResult{
 						OutDir:         cfg.outDir,
@@ -462,6 +469,10 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		}
 	}
 
+	if err := checkBuildBudgets(opts, manifest); err != nil {
+		return nil, err
+	}
+
 	return &BuildResult{
 		OutDir:           cfg.outDir,
 		Manifest:         manifest,
@@ -471,6 +482,16 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 		CacheMissReasons: missReasons,
 	}, nil
 }
+func checkBuildBudgets(opts BuildOptions, m BuildManifest) error {
+	if opts.MaxEntryBrBytes > 0 && m.EntryBrotliBytes > opts.MaxEntryBrBytes {
+		return fmt.Errorf("performance budget exceeded: entry JS brotli %d B > limit %d B (%s)", m.EntryBrotliBytes, opts.MaxEntryBrBytes, m.EntryJS)
+	}
+	if opts.MaxInitBrBytes > 0 && m.InitialTransferBrotliBytes > opts.MaxInitBrBytes {
+		return fmt.Errorf("performance budget exceeded: initial transfer brotli %d B > limit %d B", m.InitialTransferBrotliBytes, opts.MaxInitBrBytes)
+	}
+	return nil
+}
+
 
 func buildDeterministicManifest(
 	cfg resolvedBuildConfig,
