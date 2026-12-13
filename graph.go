@@ -89,6 +89,7 @@ func computeBuildConfigHash(cfg resolvedBuildConfig) string {
 	writeKV("basePath", cfg.basePath)
 	writeKV("title", cfg.title)
 	writeKV("compress", fmt.Sprintf("%t", cfg.compress))
+	writeKV("consolidate", fmt.Sprintf("%t", !cfg.noConsolidate))
 	writeKV("sourcemap", cfg.sourceMapMode)
 	writeKV("canonicalBase", cfg.canonicalBase)
 

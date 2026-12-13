@@ -46,6 +46,7 @@ type BuildOptions struct {
 	SSG           bool
 	CanonicalBase string
 	Compress      bool
+	NoConsolidate bool
 	Dev           bool
 }
 
@@ -166,6 +167,7 @@ func runBuildCLI(args []string) {
 	fs.BoolVar(&opts.SSG, "ssg", false, "Enable native static site generation (auto-loads routes.json if -routes is unset)")
 	fs.StringVar(&opts.CanonicalBase, "canonical-base", "", "Optional canonical origin prefix for SSG routes (e.g. https://markets.hanzo.ai)")
 	fs.BoolVar(&opts.Compress, "compress", true, "Precompress static assets with gzip (.gz) and brotli (.br)")
+	fs.BoolVar(&opts.NoConsolidate, "no-consolidate", false, "Disable static entry chunk consolidation (keep raw esbuild chunk fan-out)")
 	_ = fs.Parse(args)
 	if len(aliases) > 0 {
 		opts.Aliases = map[string]string(aliases)
@@ -371,6 +373,11 @@ func RunBuild(opts BuildOptions) (*BuildResult, error) {
 	}
 
 	jsEntry, cssEntries, assets, totalBytes, err := parseBuildMetafile(result.Metafile, cfg.absRoot, cfg.outDir, cfg.entryPath, cfg.basePath)
+	if err != nil {
+		return nil, err
+	}
+
+	jsEntry, assets, totalBytes, err = consolidateEntryStaticChunks(cfg, result.Metafile, jsEntry, assets, totalBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -614,6 +621,7 @@ type resolvedBuildConfig struct {
 	sourceMap      api.SourceMap
 	sourceMapMode  string
 	compress       bool
+	noConsolidate  bool
 	dev            bool
 }
 
@@ -743,6 +751,7 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 		sourceMap:      sm,
 		sourceMapMode:  smMode,
 		compress:       opts.Compress,
+		noConsolidate:  opts.NoConsolidate,
 		dev:            opts.Dev,
 	}, nil
 }
