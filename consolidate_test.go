@@ -257,3 +257,55 @@ console.log(JSON.stringify(out));
 		t.Fatalf("unexpected pure lazy result: %q", got.Pure)
 	}
 }
+
+func TestPerformanceBudgetEnforcement(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "package.json"), []byte(`{"name":"budget-test","type":"module"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "src/main.ts"), []byte(`console.log("hello hanzo performance budget");`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Generous budget passes.
+	res, err := RunBuild(BuildOptions{
+		Root:            root,
+		Entry:           "src/main.ts",
+		OutDir:          "dist-ok",
+		Compress:        true,
+		NoCache:         true,
+		MaxEntryBrBytes: 512000,
+		MaxInitBrBytes:  1024000,
+	})
+	if err != nil {
+		t.Fatalf("expected build under budget to pass, got: %v", err)
+	}
+
+	// Strict entry budget fails clearly.
+	_, err = RunBuild(BuildOptions{
+		Root:            root,
+		Entry:           "src/main.ts",
+		OutDir:          "dist-fail-entry",
+		Compress:        true,
+		NoCache:         true,
+		MaxEntryBrBytes: 1,
+	})
+	if err == nil || !strings.Contains(err.Error(), "performance budget exceeded: entry JS brotli") {
+		t.Fatalf("expected entry budget error, got: %v", err)
+	}
+
+	// Strict initial transfer budget fails clearly (even on cache hit).
+	_, err = RunBuild(BuildOptions{
+		Root:           root,
+		Entry:          "src/main.ts",
+		OutDir:         "dist-fail-init",
+		Compress:       true,
+		MaxInitBrBytes: res.Manifest.InitialTransferBrotliBytes - 1,
+	})
+	if err == nil || !strings.Contains(err.Error(), "performance budget exceeded: initial transfer brotli") {
+		t.Fatalf("expected initial transfer budget error, got: %v", err)
+	}
+}
