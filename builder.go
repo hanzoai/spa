@@ -642,6 +642,7 @@ type resolvedBuildConfig struct {
 	sourceMapMode  string
 	compress       bool
 	noConsolidate  bool
+	releaseBanner  string
 	dev            bool
 }
 
@@ -751,7 +752,14 @@ func resolveBuildConfig(opts BuildOptions) (resolvedBuildConfig, error) {
 		cacheTokenEnv = defaultCacheTokenEnv
 	}
 
+	// Give each production release fresh module URLs, including unchanged lazy
+	// chunks. Hash the value so it cannot inject text into the generated code.
+	var banner string
+	if release := os.Getenv("SPA_ASSET_RELEASE"); release != "" && !opts.Dev {
+		banner = fmt.Sprintf("/* release %x */", sha256.Sum256([]byte(release)))
+	}
 	return resolvedBuildConfig{
+		releaseBanner:  banner,
 		absRoot:        absRoot,
 		entryPath:      entryPath,
 		outDir:         outDir,
@@ -1020,6 +1028,13 @@ func workerPlugin(cfg resolvedBuildConfig, tracker *workerAssetTracker) api.Plug
 	}
 }
 
+func (cfg resolvedBuildConfig) banners() map[string]string {
+	if cfg.releaseBanner == "" {
+		return nil
+	}
+	return map[string]string{"js": cfg.releaseBanner, "css": cfg.releaseBanner}
+}
+
 func createEsbuildOptions(cfg resolvedBuildConfig) api.BuildOptions {
 	return createEsbuildOptionsWithTracker(cfg, nil)
 }
@@ -1042,6 +1057,7 @@ func createEsbuildOptionsWithTracker(cfg resolvedBuildConfig, tracker *workerAss
 	importMetaEnvJSON := fmt.Sprintf(`{"MODE":%s,"PROD":%s,"DEV":%s,"BASE_URL":%s}`, nodeEnv, isProd, isDev, basePathJSON)
 
 	return api.BuildOptions{
+		Banner: cfg.banners(),
 		EntryPointsAdvanced: []api.EntryPoint{
 			{InputPath: cfg.entryPath, OutputPath: "main"},
 		},

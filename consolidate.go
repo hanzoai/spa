@@ -302,6 +302,7 @@ func consolidateEntryStaticChunks(
 	}
 
 	pass2Opts := api.BuildOptions{
+		Banner: cfg.banners(),
 		Stdin: &api.StdinOptions{
 			Contents:   virtualEntry.String(),
 			ResolveDir: assetsDir,

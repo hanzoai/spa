@@ -1459,3 +1459,42 @@ console.log(assets);
 		t.Error("expected error for invalid -sourcemap mode")
 	}
 }
+
+func TestReleaseModuleURLs(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, filepath.Join(root, "src/main.ts"), `import "./style.css"; window.onclick=()=>import("./lazy")`)
+	writeTestFile(t, filepath.Join(root, "src/style.css"), "body{color:red}")
+	writeTestFile(t, filepath.Join(root, "src/lazy.ts"), "console.log(42)")
+	build := func(release string) map[string][]byte {
+		t.Helper()
+		t.Setenv("SPA_ASSET_RELEASE", release)
+		r, err := RunBuild(BuildOptions{Root: root, OutDir: "dist", CacheDir: filepath.Join(root, ".spa-cache")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return collectDirFiles(t, r.OutDir)
+	}
+	a, b := build("a"), build("b")
+	count := 0
+	for path := range a {
+		if strings.HasSuffix(path, ".js") || strings.HasSuffix(path, ".css") {
+			count++
+			if _, ok := b[path]; ok {
+				t.Errorf("reused %s", path)
+			}
+			for name, data := range b {
+				if bytes.Contains(data, []byte(path)) {
+					t.Errorf("%s references %s", name, path)
+				}
+			}
+		}
+	}
+	if count < 3 {
+		t.Fatal("expected entry, lazy JS and CSS")
+	}
+	for path, data := range build("b") {
+		if !bytes.Equal(data, b[path]) {
+			t.Errorf("unstable %s", path)
+		}
+	}
+}
