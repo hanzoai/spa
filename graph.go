@@ -86,6 +86,9 @@ func computeBuildConfigHash(cfg resolvedBuildConfig) string {
 	writeKV("version", version)
 	writeKV("goos", runtime.GOOS)
 	writeKV("goarch", runtime.GOARCH)
+	if cfg.releaseBanner != "" {
+		writeKV("releaseBanner", cfg.releaseBanner)
+	}
 	writeKV("basePath", cfg.basePath)
 	writeKV("title", cfg.title)
 	writeKV("compress", fmt.Sprintf("%t", cfg.compress))
