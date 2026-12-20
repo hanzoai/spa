@@ -28,24 +28,24 @@ import (
 
 // BuildOptions configures a native Go @hanzo/gui + esbuild production or dev build.
 type BuildOptions struct {
-	Root          string
-	Entry         string
-	OutDir        string
-	BasePath      string
-	Title         string
-	PublicDir     string
-	HTMLFile      string
-	Aliases       map[string]string
-	SourceMap     string
-	CacheDir      string
-	CacheRemote   string
-	CacheTokenEnv string
-	Offline       bool
-	NoCache       bool
-	Routes        string
-	SSG           bool
-	CanonicalBase string
-	Compress      bool
+	Root            string
+	Entry           string
+	OutDir          string
+	BasePath        string
+	Title           string
+	PublicDir       string
+	HTMLFile        string
+	Aliases         map[string]string
+	SourceMap       string
+	CacheDir        string
+	CacheRemote     string
+	CacheTokenEnv   string
+	Offline         bool
+	NoCache         bool
+	Routes          string
+	SSG             bool
+	CanonicalBase   string
+	Compress        bool
 	NoConsolidate   bool
 	MaxEntryBrBytes int64
 	MaxInitBrBytes  int64
@@ -491,7 +491,6 @@ func checkBuildBudgets(opts BuildOptions, m BuildManifest) error {
 	}
 	return nil
 }
-
 
 func buildDeterministicManifest(
 	cfg resolvedBuildConfig,
