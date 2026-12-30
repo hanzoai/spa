@@ -29,6 +29,7 @@ That's it. No flags, no config files, no Node.js.
 | Var | Default | Description |
 |-----|---------|-------------|
 | `PORT` | `3000` | Listen port |
+| `HOST` | every interface | Listen address; `127.0.0.1` for this machine only |
 | `ROOT` | `/public` | Static files directory |
 | `MULTI_APP` | `false` | Hostname-prefix routing to `/public/<app>/` |
 | `DEFAULT_APP` | `default` | Fallback app in multi-app mode |

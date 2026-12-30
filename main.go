@@ -48,6 +48,7 @@ import (
 	"fmt"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -175,7 +176,7 @@ func runServe(args []string) {
 		log.Printf("spa: multi-app mode, root=%s, default=%s, port=%s", root, defaultApp, port)
 		mux.Handle("/", multiAppHandler(root, defaultApp))
 	} else {
-		log.Printf("spa: serving %s on :%s", root, port)
+		log.Printf("spa: serving %s on %s", root, listenAddr())
 		mux.Handle("/", spaHandler(root))
 	}
 
@@ -184,7 +185,18 @@ func runServe(args []string) {
 	// without double-counting) and optional native IAM OIDC auth gate. When
 	// ANALYTICS_ENDPOINT and SPA_PROTECT are unset, both wraps are no-ops.
 	handler := loadProtect().wrap(loadAnalytics().wrap(mux))
-	log.Fatal(http.ListenAndServe(":"+port, handler))
+	log.Fatal(http.ListenAndServe(listenAddr(), handler))
+}
+
+// listenAddr is where the server answers: PORT (3000 unless said) on HOST. With
+// no HOST it is every interface, as in a container; a server on a person's own
+// machine says HOST=127.0.0.1.
+func listenAddr() string {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "3000"
+	}
+	return net.JoinHostPort(os.Getenv("HOST"), port)
 }
 
 // writeRuntimeConfig templates /public/config.json (or each app's config.json
